@@ -43,7 +43,7 @@ check "seeder announced under K_v2" grep -q "announced K_v2 to [1-9]" "$WORK/see
 
 get() {   # get <name> <args...>
     name=$1; shift
-    "$TSWARM" get "$SHA" --size "$SIZE" -o "$WORK/$name.out" --state-dir "$WORK/get" "$@" > "$WORK/$name.log" 2>&1
+    "$TSWARM" get "$SHA" --size "$SIZE" -o "$WORK/$name.out" --no-seed --state-dir "$WORK/get" "$@" > "$WORK/$name.log" 2>&1
 }
 same_as_source() { [ -f "$1" ] && [ "$(shasum -a 256 "$1" | cut -d' ' -f1)" = "$SHA" ]; }
 

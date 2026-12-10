@@ -10,6 +10,7 @@
  */
 
 #include "tsw_tcp_socket.h"
+#include "tsw_clock.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -27,6 +28,7 @@
 #define STREAM_MAX_BYTES   (2u * 1024u * 1024u)
 
 static int wait_for(int fd, short events, int timeout_ms) {
+    if (timeout_ms < 0) timeout_ms = 0;
     struct pollfd watch = { fd, events, 0 };
     int ready;
     do ready = poll(&watch, 1, timeout_ms);
@@ -117,8 +119,9 @@ int tsw_tcp_send_all(int fd, const void *data, size_t length, int timeout_ms) {
 
 int tsw_tcp_receive_exact(int fd, void *data, size_t length, int timeout_ms) {
     uint8_t *bytes = data;
+    int64_t deadline = tsw_clock_ms() + timeout_ms;   /* total, so a peer cannot trickle one byte per timeout */
     while (length > 0) {
-        if (wait_for(fd, POLLIN, timeout_ms) != 0) return -1;
+        if (wait_for(fd, POLLIN, (int)(deadline - tsw_clock_ms())) != 0) return -1;
         ssize_t got = recv(fd, bytes, length, 0);
         if (got < 0 && errno == EINTR) continue;
         if (got <= 0) return -1;
@@ -163,7 +166,7 @@ void tsw_peer_stream_free(tsw_peer_stream *stream) {
     stream->fd = -1;
 }
 
-static int read_more(tsw_peer_stream *stream, int timeout_ms) {
+static int read_more(tsw_peer_stream *stream, int64_t deadline) {
     if (stream->capacity - stream->length < STREAM_READ_SIZE) {
         size_t grown = stream->capacity ? stream->capacity * 2 : 4 * STREAM_READ_SIZE;
         if (grown > STREAM_MAX_BYTES) return -1;
@@ -172,7 +175,7 @@ static int read_more(tsw_peer_stream *stream, int timeout_ms) {
         stream->bytes = bigger;
         stream->capacity = grown;
     }
-    if (wait_for(stream->fd, POLLIN, timeout_ms) != 0) return -1;
+    if (wait_for(stream->fd, POLLIN, (int)(deadline - tsw_clock_ms())) != 0) return -1;
     ssize_t got;
     do got = recv(stream->fd, stream->bytes + stream->length, stream->capacity - stream->length, 0);
     while (got < 0 && errno == EINTR);
@@ -181,12 +184,27 @@ static int read_more(tsw_peer_stream *stream, int timeout_ms) {
     return 0;
 }
 
-int tsw_peer_stream_next(tsw_peer_stream *stream, size_t max_bitfield_bytes, int timeout_ms, tsw_wire_message *message) {
+static void drop_consumed(tsw_peer_stream *stream) {
     if (stream->consumed > 0) {
         memmove(stream->bytes, stream->bytes + stream->consumed, stream->length - stream->consumed);
         stream->length -= stream->consumed;
         stream->consumed = 0;
     }
+}
+
+int tsw_peer_stream_wait(tsw_peer_stream *stream, int timeout_ms) {
+    drop_consumed(stream);
+    if (stream->length > 0) return 1;
+    struct pollfd watch = { stream->fd, POLLIN, 0 };
+    int ready;
+    do ready = poll(&watch, 1, timeout_ms < 0 ? 0 : timeout_ms);
+    while (ready < 0 && errno == EINTR);
+    return ready < 0 ? -1 : ready > 0;
+}
+
+int tsw_peer_stream_next(tsw_peer_stream *stream, size_t max_bitfield_bytes, int timeout_ms, tsw_wire_message *message) {
+    int64_t deadline = tsw_clock_ms() + timeout_ms;   /* for the whole message: no slow trickle */
+    drop_consumed(stream);
     for (;;) {
         long used = stream->length ? tsw_wire_parse_message(stream->bytes, stream->length, max_bitfield_bytes, message) : 0;
         if (used < 0) return -1;
@@ -194,6 +212,6 @@ int tsw_peer_stream_next(tsw_peer_stream *stream, size_t max_bitfield_bytes, int
             stream->consumed = (size_t)used;
             return 0;
         }
-        if (read_more(stream, timeout_ms) != 0) return -1;
+        if (read_more(stream, deadline) != 0) return -1;
     }
 }

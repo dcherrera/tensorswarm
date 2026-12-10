@@ -11,6 +11,7 @@
 
 #include "tsw_peer_source.h"
 #include "../wire/tsw_peer_id.h"
+#include "../net/tsw_clock.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,7 +20,8 @@
 
 #define PEER_CONNECT_TIMEOUT_MS   10000
 #define PEER_MESSAGE_TIMEOUT_MS   60000
-#define PEER_OPEN_MAX_MESSAGES    64
+#define PEER_OPEN_WAIT_MS         5000    /* opening messages; a choked peer is kept after this */
+#define PEER_KEEPALIVE_MS         60000
 #define PEER_PIECE_LEVEL          8u
 #define PEER_DEFAULT_QUEUE        64u
 
@@ -36,6 +38,32 @@ static int apply_state_message(tsw_peer_source *source, const tsw_wire_message *
         tsw_extended_handshake_decode(message->payload, message->payload_length, &source->remote);
     }
     return 0;
+}
+
+/* Reads messages until unchoked or the time is up, sending a keep-alive each minute. @return 0 unchoked, 1 still
+ * choked, -1 error. */
+static int read_until_unchoked(tsw_peer_source *source, int timeout_ms) {
+    int64_t deadline = tsw_clock_ms() + timeout_ms;
+    while (!source->unchoked) {
+        int64_t now = tsw_clock_ms();
+        if (now >= deadline) return 1;
+        if (now >= source->next_keepalive_ms) {
+            static const uint8_t keepalive[4] = { 0 };
+            if (tsw_tcp_send_all(source->fd, keepalive, sizeof keepalive, PEER_MESSAGE_TIMEOUT_MS) != 0) return -1;
+            source->next_keepalive_ms = now + PEER_KEEPALIVE_MS;
+        }
+        int64_t wait = deadline - now < 1000 ? deadline - now : 1000;
+        int ready = tsw_peer_stream_wait(&source->stream, (int)wait);
+        tsw_wire_message message;
+        if (ready < 0) return -1;
+        if (ready > 0 && (tsw_peer_stream_next(&source->stream, source->bitfield_bytes, PEER_MESSAGE_TIMEOUT_MS, &message) != 0 ||
+                          apply_state_message(source, &message) != 0)) return -1;
+    }
+    return 0;
+}
+
+int tsw_peer_source_wait_unchoked(tsw_peer_source *source, int timeout_ms) {
+    return read_until_unchoked(source, timeout_ms);
 }
 
 static int exchange_handshakes(tsw_peer_source *source, const uint8_t key[20]) {
@@ -72,13 +100,10 @@ int tsw_peer_source_open(tsw_peer_source *source, const char *endpoint, const ui
     tsw_wire_append_simple(&out, TSW_WIRE_INTERESTED);
     int sent = tsw_tcp_send_all(source->fd, out.bytes, out.length, PEER_CONNECT_TIMEOUT_MS);
     tsw_byte_buffer_free(&out);
-    tsw_wire_message message;
-    for (int i = 0; sent == 0 && i < PEER_OPEN_MAX_MESSAGES && !source->unchoked; i++) {
-        if (tsw_peer_stream_next(&source->stream, source->bitfield_bytes, PEER_MESSAGE_TIMEOUT_MS, &message) != 0 ||
-            apply_state_message(source, &message) != 0) break;
-    }
-    if (!source->unchoked) {
-        fprintf(stderr, "tswarm: peer %s: never unchoked us\n", endpoint);
+    source->next_keepalive_ms = tsw_clock_ms() + PEER_KEEPALIVE_MS;
+    if (sent != 0 || (read_until_unchoked(source, PEER_OPEN_WAIT_MS) != 0 && !source->remote.has_record &&
+                      !source->remote.manifest_count)) {
+        fprintf(stderr, "tswarm: peer %s: no opening messages\n", endpoint);
         return -1;
     }
     source->queue_depth = source->remote.request_queue_depth ? source->remote.request_queue_depth : PEER_DEFAULT_QUEUE;
@@ -144,19 +169,26 @@ static int send_block_requests(tsw_peer_source *source, uint32_t piece_index, si
 }
 
 int tsw_peer_source_fetch_piece(tsw_peer_source *source, uint32_t piece_index, uint8_t *buffer, size_t piece_bytes) {
+    if (piece_bytes == 0 || piece_bytes > TSW_CANONICAL_PIECE_LENGTH) return -1;
+    if (!source->unchoked) return -3;
     if (piece_index >= source->piece_count || !(source->bitfield[piece_index / 8] & (0x80 >> (piece_index % 8)))) return -2;
     size_t block_count = (piece_bytes + TSW_WIRE_BLOCK_SIZE - 1) / TSW_WIRE_BLOCK_SIZE;
     size_t requested = block_count < source->queue_depth ? block_count : source->queue_depth;
     if (send_block_requests(source, piece_index, 0, requested, piece_bytes) != 0) return -1;
     size_t received = 0;
+    uint8_t have_block[TSW_CANONICAL_PIECE_LENGTH / TSW_WIRE_BLOCK_SIZE] = { 0 };
     tsw_wire_message message;
     while (received < block_count) {
         if (tsw_peer_stream_next(&source->stream, source->bitfield_bytes, PEER_MESSAGE_TIMEOUT_MS, &message) != 0) return -1;
-        if (apply_state_message(source, &message) != 0 || !source->unchoked) return -1;
+        if (apply_state_message(source, &message) != 0) return -1;
+        if (!source->unchoked) return -3;   /* BEP 3: outstanding requests are dropped; the piece goes back */
         if (message.type != TSW_WIRE_PIECE || message.piece_index != piece_index) continue;
         size_t begin = message.begin;
         if (begin % TSW_WIRE_BLOCK_SIZE || begin + message.payload_length > piece_bytes) return -1;
+        if (have_block[begin / TSW_WIRE_BLOCK_SIZE]) continue;   /* a late duplicate from before a choke */
+        have_block[begin / TSW_WIRE_BLOCK_SIZE] = 1;
         memcpy(buffer + begin, message.payload, message.payload_length);
+        tsw_rate_limiter_take(source->download_limiter, message.payload_length);
         received++;
         if (requested < block_count) {
             if (send_block_requests(source, piece_index, requested, requested + 1, piece_bytes) != 0) return -1;

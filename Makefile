@@ -34,11 +34,13 @@ LIB_SOURCES := src/hash/tsw_sha256.c src/hash/tsw_hex.c src/hash/tsw_merkle.c \
                src/dht/tsw_dht_state_file.c src/dht/tsw_dht_runner.c \
                src/json/tsw_json.c src/net/tsw_http_get.c src/manifest/tsw_file_type.c src/manifest/tsw_manifest.c \
                src/manifest/tsw_link.c src/manifest/tsw_hf_listing.c src/wire/tsw_get_message.c \
-               src/transfer/tsw_manifest_fetch.c
+               src/transfer/tsw_manifest_fetch.c src/net/tsw_clock.c src/transfer/tsw_rate_limiter.c src/transfer/tsw_choker.c \
+               src/transfer/tsw_seed_caps.c
 LIB_OBJECTS := $(LIB_SOURCES:%.c=$(BUILD)/%.o)
 LIBRARY     := $(BUILD)/libtensorswarm.a
 CLI         := $(BUILD)/tswarm
-TESTS       := $(BUILD)/test_sha256 $(BUILD)/test_merkle $(BUILD)/test_bencode $(BUILD)/test_wire $(BUILD)/test_dht $(BUILD)/test_dht_network $(BUILD)/test_manifest $(BUILD)/test_link_json
+TESTS       := $(BUILD)/test_sha256 $(BUILD)/test_merkle $(BUILD)/test_bencode $(BUILD)/test_wire $(BUILD)/test_dht $(BUILD)/test_dht_network $(BUILD)/test_manifest $(BUILD)/test_link_json \
+               $(BUILD)/test_seed_policy
 
 all: $(LIBRARY) $(CLI)
 
@@ -50,7 +52,7 @@ $(LIBRARY): $(LIB_OBJECTS)
 	ar rcs $@ $^
 
 $(CLI): $(BUILD)/src/cli/tswarm_main.o $(BUILD)/src/cli/tswarm_dht_commands.o $(BUILD)/src/cli/tswarm_manifest_commands.o \
-          $(BUILD)/src/cli/tswarm_model_commands.o $(LIBRARY) \
+          $(BUILD)/src/cli/tswarm_model_commands.o $(BUILD)/src/cli/tswarm_seed_options.o $(LIBRARY) \
           $(BUILD)/src/ingot/tsw_ingot_decode.o $(INGOT_LIBRARY)
 	$(CC) $(CFLAGS) $^ -lm -o $@
 
@@ -69,8 +71,12 @@ $(BUILD)/tsw_test_flip_proxy: $(BUILD)/test/host/tsw_test_flip_proxy.o $(LIBRARY
 $(BUILD)/tsw_test_impersonate_proxy: $(BUILD)/test/host/tsw_test_impersonate_proxy.o $(LIBRARY)
 	$(CC) $(CFLAGS) $^ -o $@
 
-test: $(TESTS) $(CLI) $(INGOT_CLI) $(BUILD)/tsw_test_safetensors $(BUILD)/tsw_test_flip_proxy $(BUILD)/tsw_test_impersonate_proxy $(BUILD)/test_libtorrent_roots
-	@set -e; for t in $(TESTS); do $$t; done
+$(BUILD)/tsw_test_flood: $(BUILD)/test/host/tsw_test_flood.o
+	$(CC) $(CFLAGS) $^ -o $@
+
+test: $(TESTS) $(CLI) $(INGOT_CLI) $(BUILD)/tsw_test_safetensors $(BUILD)/tsw_test_flip_proxy $(BUILD)/tsw_test_impersonate_proxy $(BUILD)/test_libtorrent_roots \
+      $(BUILD)/tsw_test_flood
+	@set -e; for t in $(TESTS); do $$t $(BUILD); done
 	@$(BUILD)/test_libtorrent_roots test/reference/libtorrent
 	@sh test/host/test_merkle_reference.sh $(CLI) $(BUILD)/test_fixtures
 	@sh test/host/test_fetch_local.sh $(CLI) $(BUILD)/tsw_test_flip_proxy $(BUILD)/test_fetch $(BUILD)/tsw_test_impersonate_proxy
@@ -78,6 +84,7 @@ test: $(TESTS) $(CLI) $(INGOT_CLI) $(BUILD)/tsw_test_safetensors $(BUILD)/tsw_te
 	@sh test/host/test_manifest_cli.sh $(CLI) $(BUILD)/test_manifest_cli
 	@sh test/host/test_model_local.sh $(CLI) $(BUILD)/tsw_test_flip_proxy $(BUILD)/test_model_local
 	@sh test/host/test_ingot_local.sh $(CLI) $(INGOT_CLI) $(BUILD)/tsw_test_safetensors $(BUILD)/test_ingot_local
+	@sh test/host/test_seed_limits.sh $(CLI) $(BUILD)/tsw_test_flood $(BUILD)/test_seed_limits
 
 clean:
 	rm -rf $(BUILD)
@@ -111,7 +118,7 @@ $(INGOT_LIBRARY): $(INGOT_OBJECTS)
 
 # The encoder CLI, for tests and for making .ingot forms (tswarm only decodes).
 $(INGOT_CLI): $(FOUNDRY)/ingot/cli/ingot_main.c $(FOUNDRY)/ingot/cli/ingot_cli_info.c $(INGOT_LIBRARY)
-	$(CC) $(FOUNDRY_CFLAGS) $^ -lm -o $@
+	$(CC) $(FOUNDRY_CFLAGS) $(filter %.c %.a,$^) -lm -o $@
 
 $(BUILD)/tsw_test_safetensors: $(BUILD)/test/host/tsw_test_safetensors.o
 	$(CC) $(CFLAGS) $^ -o $@

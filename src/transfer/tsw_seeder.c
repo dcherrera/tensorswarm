@@ -17,24 +17,47 @@
 #include "../wire/tsw_extended_handshake.h"
 #include "../wire/tsw_get_message.h"
 #include "../wire/tsw_peer_id.h"
+#include "../net/tsw_clock.h"
+#include "tsw_choker.h"
+#include "tsw_rate_limiter.h"
 
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
-#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
-#define SEEDER_HANDSHAKE_TIMEOUT_MS  30000
-#define SEEDER_IDLE_TIMEOUT_MS       120000
+#define SEEDER_HANDSHAKE_TIMEOUT_MS  10000   /* whole handshake */
+#define SEEDER_MESSAGE_TIMEOUT_MS    30000   /* whole message, once its first byte is in */
+#define SEEDER_IDLE_TIMEOUT_MS       120000  /* no message at all (BEP 3 keep-alives come every 2 min) */
 #define SEEDER_SEND_TIMEOUT_MS       60000
+#define SEEDER_POLL_MS               500     /* how often a connection re-reads choke state and caps */
 #define SEEDER_PIECE_LEVEL           8u      /* 4 MiB / 16 KiB = 2^8 leaves */
 #define SEEDER_REQUEST_QUEUE_DEPTH   250
+#define SEEDER_MAX_CONNECTIONS       TSW_CHOKER_MAX_PEERS
 
-static atomic_int active_connections;
+struct tsw_seeder {
+    tsw_seed_set       set;
+    tsw_seed_caps      caps;
+    pthread_mutex_t    lock;
+    pthread_cond_t     changed;
+    tsw_choker         choker;
+    tsw_rate_limiter   upload_limiter;
+    tsw_monthly_upload monthly;
+    uint64_t          *file_uploaded;   /* per file, this session */
+    uint8_t            connection_ips[SEEDER_MAX_CONNECTIONS][16];
+    int                connection_ip_used[SEEDER_MAX_CONNECTIONS];
+    int                connections;
+    int                handshaking;
+    int                refused;
+    uint64_t           uploaded;
+    int                stopping;
+};
 
 int tsw_served_file_open(const char *path, tsw_served_file *served) {
     memset(served, 0, sizeof *served);
@@ -74,12 +97,37 @@ void tsw_served_manifest_set(tsw_served_manifest *served, uint8_t *bytes, size_t
 }
 
 typedef struct {
+    tsw_seeder            *seeder;
     const tsw_seed_set    *set;
     int                    fd;
+    int                    ip_slot;       /* index into seeder->connection_ips */
+    int                    choker_slot;   /* -1 until the handshake routed it to a file */
+    int                    sent_unchoked; /* what the peer was last told */
+    size_t                 file_index;
     const tsw_served_file *file;          /* the file of this connection, or NULL (manifest connection) */
     uint8_t                peer_get_id;   /* the peer's id for tsw_get, from its extended handshake */
     tsw_byte_buffer        out;
 } seeder_connection;
+
+/* Under the lock: 1 when the file met its ratio target this session. */
+static int file_ratio_met(const tsw_seeder *seeder, size_t index) {
+    double target = seeder->caps.ratio * (double)seeder->set.files[index].record.size;
+    return seeder->caps.ratio > 0 && (double)seeder->file_uploaded[index] >= target;
+}
+
+/* Charges the upload caps for bytes about to be sent (sleeps for the rate cap). */
+static void charge_upload(seeder_connection *connection, uint64_t bytes, int counts_for_file) {
+    tsw_seeder *seeder = connection->seeder;
+    tsw_rate_limiter_take(&seeder->upload_limiter, bytes);
+    pthread_mutex_lock(&seeder->lock);
+    seeder->uploaded += bytes;
+    tsw_monthly_upload_add(&seeder->monthly, bytes, time(NULL));
+    if (counts_for_file) {
+        seeder->file_uploaded[connection->file_index] += bytes;
+        tsw_choker_uploaded(&seeder->choker, connection->choker_slot, bytes);
+    }
+    pthread_mutex_unlock(&seeder->lock);
+}
 
 static int send_buffer(int fd, tsw_byte_buffer *out) {
     int result = out->out_of_memory ? -1 : tsw_tcp_send_all(fd, out->bytes, out->length, SEEDER_SEND_TIMEOUT_MS);
@@ -94,9 +142,11 @@ static int send_block(seeder_connection *connection, const tsw_wire_message *req
     if (request->piece_index >= piece_count || request->length == 0 || request->length > TSW_WIRE_BLOCK_SIZE ||
         request->begin + (uint64_t)request->length > TSW_CANONICAL_PIECE_LENGTH || offset + request->length > served->record.size)
         return -1;
+    if (!connection->sent_unchoked) return 0;   /* BEP 3: requests while choked are dropped */
     uint8_t block[TSW_WIRE_BLOCK_SIZE];
     ssize_t got = pread(served->file_descriptor, block, request->length, (off_t)offset);
     if (got != (ssize_t)request->length) return -1;
+    charge_upload(connection, request->length, 1);
     tsw_wire_append_piece(&connection->out, request->piece_index, request->begin, block, request->length);
     return send_buffer(connection->fd, &connection->out);
 }
@@ -152,6 +202,7 @@ static int answer_manifest_request(seeder_connection *connection, const tsw_wire
     tsw_byte_buffer body;
     tsw_byte_buffer_init(&body);
     int encoded = tsw_get_encode(&reply, &body);
+    if (encoded == 0) charge_upload(connection, body.length, 0);
     if (encoded == 0) tsw_wire_append_extended(&connection->out, connection->peer_get_id, body.bytes, body.length);
     tsw_byte_buffer_free(&body);
     return encoded == 0 ? send_buffer(connection->fd, &connection->out) : -1;
@@ -188,7 +239,12 @@ static int route_handshake(seeder_connection *connection, const uint8_t key[20],
     const tsw_seed_set *set = connection->set;
     for (size_t i = 0; i < set->file_count; i++)
         if (memcmp(key, set->files[i].lookup_key, 20) == 0 || memcmp(key, set->files[i].truncated_infohash, 20) == 0) {
+            pthread_mutex_lock(&connection->seeder->lock);
+            int done = file_ratio_met(connection->seeder, i);
+            pthread_mutex_unlock(&connection->seeder->lock);
+            if (done) return -1;
             connection->file = &set->files[i];
+            connection->file_index = i;
             return 0;
         }
     for (size_t i = 0; extensions && i < set->manifest_count; i++)
@@ -218,64 +274,227 @@ static int handle_message(seeder_connection *connection, const tsw_wire_message 
     if (message->type == TSW_WIRE_EXTENDED && message->extended_id == TSW_GET_LOCAL_EXTENSION_ID)
         return answer_manifest_request(connection, message);
     if (!connection->file) return 0;   /* manifest connection: nothing else to serve */
-    if (message->type == TSW_WIRE_INTERESTED) {
-        tsw_wire_append_simple(&connection->out, TSW_WIRE_UNCHOKE);
-        return send_buffer(connection->fd, &connection->out);
+    if (message->type == TSW_WIRE_INTERESTED || message->type == TSW_WIRE_NOT_INTERESTED) {
+        pthread_mutex_lock(&connection->seeder->lock);
+        tsw_choker_set_interested(&connection->seeder->choker, connection->choker_slot,
+                                  message->type == TSW_WIRE_INTERESTED, tsw_clock_ms());
+        pthread_mutex_unlock(&connection->seeder->lock);
+        return 0;
     }
     if (message->type == TSW_WIRE_REQUEST) return send_block(connection, message);
     if (message->type == TSW_WIRE_HASH_REQUEST) return send_hashes(connection, &message->hash_request);
     return 0;
 }
 
+/* Re-reads the choker and the caps; sends choke / unchoke on a change. @return 0, or -1 to close. */
+static int follow_choke_state(seeder_connection *connection) {
+    tsw_seeder *seeder = connection->seeder;
+    pthread_mutex_lock(&seeder->lock);
+    tsw_choker_tick(&seeder->choker, tsw_clock_ms());
+    int unchoked = tsw_choker_is_unchoked(&seeder->choker, connection->choker_slot);
+    int done = file_ratio_met(seeder, connection->file_index);
+    int stopping = seeder->stopping;
+    pthread_mutex_unlock(&seeder->lock);
+    if (done || stopping) return -1;
+    if (unchoked == connection->sent_unchoked) return 0;
+    connection->sent_unchoked = unchoked;
+    tsw_wire_append_simple(&connection->out, unchoked ? TSW_WIRE_UNCHOKE : TSW_WIRE_CHOKE);
+    return send_buffer(connection->fd, &connection->out);
+}
+
+static int join_choker(seeder_connection *connection) {
+    if (!connection->file) return 0;
+    pthread_mutex_lock(&connection->seeder->lock);
+    connection->choker_slot = tsw_choker_add(&connection->seeder->choker, tsw_clock_ms());
+    pthread_mutex_unlock(&connection->seeder->lock);
+    return connection->choker_slot >= 0 ? 0 : -1;
+}
+
+/* Handshake under the handshaking cap; the slot is freed whatever the outcome. */
+static int open_connection(seeder_connection *connection, int *extensions) {
+    tsw_seeder *seeder = connection->seeder;
+    int result = handshake_with_peer(connection, extensions);
+    pthread_mutex_lock(&seeder->lock);
+    seeder->handshaking--;
+    pthread_mutex_unlock(&seeder->lock);
+    if (result != 0 || join_choker(connection) != 0) return -1;
+    return send_opening(connection, *extensions);
+}
+
 static void serve_connection(seeder_connection *connection) {
     int extensions = 0;
     tsw_byte_buffer_init(&connection->out);
-    if (handshake_with_peer(connection, &extensions) != 0 || send_opening(connection, extensions) != 0) {
+    if (open_connection(connection, &extensions) != 0) {
         tsw_byte_buffer_free(&connection->out);
         return;
     }
     tsw_peer_stream stream;
     tsw_peer_stream_init(&stream, connection->fd);
     size_t max_bitfield = connection->file ? (size_t)((tsw_file_record_piece_count(&connection->file->record) + 7) / 8) : 0;
-    tsw_wire_message message;
-    while (tsw_peer_stream_next(&stream, max_bitfield, SEEDER_IDLE_TIMEOUT_MS, &message) == 0 &&
-           handle_message(connection, &message) == 0) {}
+    int64_t last_message = tsw_clock_ms();
+    for (;;) {
+        if (connection->file && follow_choke_state(connection) != 0) break;
+        if (!connection->file && connection->seeder->stopping) break;
+        int ready = tsw_peer_stream_wait(&stream, SEEDER_POLL_MS);
+        if (ready < 0 || (ready == 0 && tsw_clock_ms() - last_message > SEEDER_IDLE_TIMEOUT_MS)) break;
+        if (ready == 0) continue;
+        tsw_wire_message message;
+        if (tsw_peer_stream_next(&stream, max_bitfield, SEEDER_MESSAGE_TIMEOUT_MS, &message) != 0 ||
+            handle_message(connection, &message) != 0) break;
+        last_message = tsw_clock_ms();
+    }
     tsw_peer_stream_free(&stream);
     tsw_byte_buffer_free(&connection->out);
 }
 
 static void *connection_thread(void *argument) {
     seeder_connection *connection = argument;
+    tsw_seeder *seeder = connection->seeder;
     serve_connection(connection);
     close(connection->fd);
+    pthread_mutex_lock(&seeder->lock);
+    if (connection->choker_slot >= 0) tsw_choker_remove(&seeder->choker, connection->choker_slot);
+    seeder->connection_ip_used[connection->ip_slot] = 0;
+    seeder->connections--;
+    pthread_cond_broadcast(&seeder->changed);
+    pthread_mutex_unlock(&seeder->lock);
     free(connection);
-    atomic_fetch_sub(&active_connections, 1);
     return NULL;
 }
 
-int tsw_seeder_run(const tsw_seed_set *set, int listen_fd, int max_connections) {
+tsw_seeder *tsw_seeder_new(const tsw_seed_set *set, const tsw_seed_caps *caps, const char *monthly_path) {
+    tsw_seeder *seeder = calloc(1, sizeof *seeder);
+    if (!seeder) return NULL;
+    seeder->set = *set;
+    seeder->caps = *caps;
+    if (seeder->caps.max_connections > SEEDER_MAX_CONNECTIONS) seeder->caps.max_connections = SEEDER_MAX_CONNECTIONS;
+    if (caps->max_files > 0 && seeder->set.file_count > (size_t)caps->max_files) {
+        fprintf(stderr, "tswarm: seeding the first %d of %zu files (max files seeded)\n", caps->max_files, set->file_count);
+        seeder->set.file_count = (size_t)caps->max_files;
+    }
+    seeder->file_uploaded = calloc(seeder->set.file_count + 1, sizeof *seeder->file_uploaded);
+    if (!seeder->file_uploaded) {
+        free(seeder);
+        return NULL;
+    }
+    pthread_mutex_init(&seeder->lock, NULL);
+    pthread_cond_init(&seeder->changed, NULL);
+    tsw_choker_init(&seeder->choker, caps->upload_slots, tsw_clock_ms());
+    tsw_rate_limiter_init(&seeder->upload_limiter, caps->upload_rate);
+    tsw_monthly_upload_load(&seeder->monthly, monthly_path, time(NULL));
+    return seeder;
+}
+
+/* The peer address as 16 bytes (IPv4 mapped into IPv6), for the per-IP cap. */
+static void address_key(const struct sockaddr_storage *address, uint8_t key[16]) {
+    memset(key, 0, 16);
+    if (address->ss_family == AF_INET6) {
+        memcpy(key, &((const struct sockaddr_in6 *)address)->sin6_addr, 16);
+    } else if (address->ss_family == AF_INET) {
+        key[10] = key[11] = 0xff;
+        memcpy(key + 12, &((const struct sockaddr_in *)address)->sin_addr, 4);
+    }
+}
+
+/* Under the lock: a free ip slot when every cap allows one more connection from key, else -1. */
+static int admit(tsw_seeder *seeder, const uint8_t key[16]) {
+    if (seeder->connections >= seeder->caps.max_connections || seeder->handshaking >= seeder->caps.max_handshaking) return -1;
+    int same_ip = 0, free_slot = -1;
+    for (int i = 0; i < SEEDER_MAX_CONNECTIONS; i++) {
+        if (!seeder->connection_ip_used[i]) { if (free_slot < 0) free_slot = i; continue; }
+        if (memcmp(seeder->connection_ips[i], key, 16) == 0) same_ip++;
+    }
+    if (same_ip >= seeder->caps.max_connections_per_ip) return -1;
+    return free_slot;
+}
+
+/* Starts a thread for an accepted connection, or closes it when a cap refuses it. */
+static void accept_connection(tsw_seeder *seeder, int fd, const struct sockaddr_storage *address) {
+    uint8_t key[16];
+    address_key(address, key);
+    seeder_connection *connection = calloc(1, sizeof *connection);
+    pthread_mutex_lock(&seeder->lock);
+    int slot = connection ? admit(seeder, key) : -1;
+    if (slot < 0) {
+        seeder->refused++;
+        pthread_mutex_unlock(&seeder->lock);
+        free(connection);
+        close(fd);
+        return;
+    }
+    memcpy(seeder->connection_ips[slot], key, 16);
+    seeder->connection_ip_used[slot] = 1;
+    seeder->connections++;
+    seeder->handshaking++;
+    pthread_mutex_unlock(&seeder->lock);
+    *connection = (seeder_connection){ .seeder = seeder, .set = &seeder->set, .fd = fd, .ip_slot = slot, .choker_slot = -1 };
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, connection_thread, connection) != 0) {
+        pthread_mutex_lock(&seeder->lock);
+        seeder->connection_ip_used[slot] = 0;
+        seeder->connections--;
+        seeder->handshaking--;
+        pthread_mutex_unlock(&seeder->lock);
+        close(fd);
+        free(connection);
+        return;
+    }
+    pthread_detach(thread);
+}
+
+/* Once per poll: pauses uploads outside active hours or past the monthly cap. @return 1 when every file met its ratio. */
+static int review_caps(tsw_seeder *seeder) {
+    time_t now = time(NULL);
+    struct tm local;
+    localtime_r(&now, &local);
+    pthread_mutex_lock(&seeder->lock);
+    int over_month = seeder->caps.monthly_upload > 0 && seeder->monthly.bytes >= seeder->caps.monthly_upload;
+    tsw_choker_set_paused(&seeder->choker, over_month || !tsw_seed_hours_active(&seeder->caps, local.tm_hour));
+    int all_done = seeder->set.file_count > 0;
+    for (size_t i = 0; i < seeder->set.file_count && all_done; i++) all_done = file_ratio_met(seeder, i);
+    pthread_mutex_unlock(&seeder->lock);
+    return all_done;
+}
+
+int tsw_seeder_run(tsw_seeder *seeder, int listen_fd, int stop_when_ratio_met) {
     for (;;) {
-        int fd = accept(listen_fd, NULL, NULL);
+        if (review_caps(seeder) && stop_when_ratio_met) return 0;
+        struct pollfd watch = { listen_fd, POLLIN, 0 };
+        int ready = poll(&watch, 1, SEEDER_POLL_MS);
+        if (ready < 0 && errno != EINTR) return -1;
+        if (ready <= 0) continue;
+        struct sockaddr_storage address;
+        socklen_t address_length = sizeof address;
+        int fd = accept(listen_fd, (struct sockaddr *)&address, &address_length);
         if (fd < 0) {
-            if (errno == EINTR || errno == ECONNABORTED) continue;
+            if (errno == EINTR || errno == ECONNABORTED || errno == EAGAIN || errno == EMFILE || errno == ENFILE) continue;
             return -1;
         }
-        seeder_connection *connection = calloc(1, sizeof *connection);
-        if (!connection || atomic_load(&active_connections) >= max_connections) {
-            free(connection);
-            close(fd);
-            continue;
-        }
-        connection->set = set;
-        connection->fd = fd;
-        atomic_fetch_add(&active_connections, 1);
-        pthread_t thread;
-        if (pthread_create(&thread, NULL, connection_thread, connection) != 0) {
-            atomic_fetch_sub(&active_connections, 1);
-            close(fd);
-            free(connection);
-            continue;
-        }
-        pthread_detach(thread);
+        accept_connection(seeder, fd, &address);
     }
+}
+
+void tsw_seeder_get_stats(tsw_seeder *seeder, tsw_seeder_stats *stats) {
+    pthread_mutex_lock(&seeder->lock);
+    stats->uploaded = seeder->uploaded;
+    stats->monthly_uploaded = seeder->monthly.bytes;
+    stats->connections = seeder->connections;
+    stats->refused = seeder->refused;
+    stats->files_done = 0;
+    for (size_t i = 0; i < seeder->set.file_count; i++) stats->files_done += file_ratio_met(seeder, i);
+    pthread_mutex_unlock(&seeder->lock);
+}
+
+void tsw_seeder_free(tsw_seeder *seeder) {
+    if (!seeder) return;
+    pthread_mutex_lock(&seeder->lock);
+    seeder->stopping = 1;
+    while (seeder->connections > 0) pthread_cond_wait(&seeder->changed, &seeder->lock);
+    if (tsw_monthly_upload_save(&seeder->monthly) != 0) fprintf(stderr, "tswarm: cannot save %s\n", seeder->monthly.path);
+    pthread_mutex_unlock(&seeder->lock);
+    tsw_rate_limiter_destroy(&seeder->upload_limiter);
+    pthread_cond_destroy(&seeder->changed);
+    pthread_mutex_destroy(&seeder->lock);
+    free(seeder->file_uploaded);
+    free(seeder);
 }

@@ -1,0 +1,117 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 David (Corey) Herrera */
+/**
+ * @file tswarm_seed_options.c
+ * @brief Implementation of the shared seeding options and the serve step.
+ *
+ * @status None
+ * @issues None
+ * @todo None
+ */
+
+#include "tswarm_seed_options.h"
+#include "../net/tsw_tcp_socket.h"
+#include "../transfer/tsw_choker.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+void tswarm_seed_options_init(tswarm_seed_options *options) {
+    memset(options, 0, sizeof *options);
+    tsw_seed_caps_default(&options->caps);
+    options->port = TSWARM_DEFAULT_PORT;
+}
+
+static int parse_count(const char *text, int low, int high, int *out) {
+    char *end = NULL;
+    long value = strtol(text, &end, 10);
+    if (!end || *end || end == text || value < low || value > high) return -1;
+    *out = (int)value;
+    return 0;
+}
+
+static int parse_ratio(const char *text, double *ratio) {
+    char *end = NULL;
+    double value = strtod(text, &end);
+    if (!end || *end || end == text || !(value >= 0) || value > 1e6) return -1;
+    *ratio = value;
+    return 0;
+}
+
+int tswarm_seed_parse_option(int argc, char **argv, int *index, tswarm_seed_options *options) {
+    const char *option = argv[*index];
+    if (strcmp(option, "--no-seed") == 0) {
+        options->no_seed = 1;
+        return 1;
+    }
+    static const char *const with_value[] = { "--listen", "--seed-ratio", "--max-upload-rate", "--max-download-rate",
+                                              "--monthly-upload", "--seed-hours", "--max-connections",
+                                              "--max-connections-per-ip", "--upload-slots", "--max-seeded-files" };
+    int known = -1;
+    for (int i = 0; i < (int)(sizeof with_value / sizeof with_value[0]); i++)
+        if (strcmp(option, with_value[i]) == 0) known = i;
+    if (known < 0) return 0;
+    if (*index + 1 >= argc) return -1;
+    const char *value = argv[++*index];
+    tsw_seed_caps *caps = &options->caps;
+    int port = 0, result;
+    switch (known) {
+    case 0: result = parse_count(value, 1, 65535, &port); options->port = port; break;
+    case 1: result = parse_ratio(value, &caps->ratio); options->ratio_given = 1; break;
+    case 2: result = tsw_seed_parse_size(value, &caps->upload_rate); break;
+    case 3: result = tsw_seed_parse_size(value, &caps->download_rate); break;
+    case 4: result = tsw_seed_parse_size(value, &caps->monthly_upload); break;
+    case 5: result = tsw_seed_parse_hours(value, &caps->hours_start, &caps->hours_end); break;
+    case 6: result = parse_count(value, 1, TSW_CHOKER_MAX_PEERS, &caps->max_connections); break;
+    case 7: result = parse_count(value, 1, TSW_CHOKER_MAX_PEERS, &caps->max_connections_per_ip); break;
+    case 8: result = parse_count(value, 1, 64, &caps->upload_slots); break;
+    default: result = parse_count(value, 1, 1 << 20, &caps->max_files); break;
+    }
+    return result == 0 ? 1 : -1;
+}
+
+static void announce_set(tswarm_dht_options *dht, const tsw_seed_set *set, uint16_t port) {
+    tswarm_dht_announce_list *list = calloc(1, sizeof *list);
+    if (!list) return;
+    for (size_t i = 0; i < set->manifest_count && list->count < TSWARM_DHT_MAX_ANNOUNCE; i++) {
+        memcpy(list->keys[list->count], set->manifests[i].lookup_key, 20);
+        snprintf(list->labels[list->count++], sizeof list->labels[0], "K_man");
+    }
+    for (size_t i = 0; i < set->file_count; i++) tswarm_dht_add_file_keys(list, &set->files[i].record);
+    if (tswarm_dht_start_announcer(dht, list, port) != 0)
+        fprintf(stderr, "tswarm: DHT unavailable; seeding to peers that know this address only\n");
+    free(list);
+}
+
+int tswarm_seed_serve(tswarm_seed_options *options, tswarm_dht_options *dht, const tsw_seed_set *set, int stop_when_ratio_met) {
+    int listen_fd = tsw_tcp_listen((uint16_t)options->port);
+    if (listen_fd < 0) {
+        fprintf(stderr, "tswarm: cannot listen on port %ld\n", options->port);
+        return 1;
+    }
+    char monthly_path[4096];
+    const char *monthly = tswarm_dht_state_file(dht, "upload_month", monthly_path, sizeof monthly_path) == 0 ? monthly_path : NULL;
+    tsw_seeder *seeder = tsw_seeder_new(set, &options->caps, monthly);
+    if (!seeder) {
+        close(listen_fd);
+        fprintf(stderr, "tswarm: out of memory\n");
+        return 1;
+    }
+    printf("seeding %zu files on port %ld", set->file_count, options->port);
+    if (options->caps.ratio > 0) printf(" until ratio %.2f", options->caps.ratio);
+    printf("\n");
+    fflush(stdout);
+    if (dht->enabled) announce_set(dht, set, (uint16_t)options->port);
+    int result = tsw_seeder_run(seeder, listen_fd, stop_when_ratio_met);
+    tsw_seeder_stats stats;
+    tsw_seeder_get_stats(seeder, &stats);
+    printf("seeding %s: %llu bytes uploaded, %d of %zu files at their ratio, %d connections refused by caps\n",
+           result == 0 ? "done" : "stopped", (unsigned long long)stats.uploaded, stats.files_done, set->file_count,
+           stats.refused);
+    if (result != 0) fprintf(stderr, "tswarm: accept failed; seeding stopped\n");
+    tsw_seeder_free(seeder);
+    close(listen_fd);
+    return result == 0 ? 0 : 1;
+}

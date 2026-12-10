@@ -100,6 +100,16 @@ piece but the last is exactly 16 KiB, the last holds the rest; `total_size` must
 downloader keeps the bytes only if their SHA-256 is the id, then parses the manifest (section 7); a peer that sends
 other bytes is dropped.
 
+### 4.4 Choking and seeder limits
+
+A seeder unchokes a few interested peers (default 4 regular slots, ranked every 10 s by the rate we upload to them)
+plus one optimistic slot that rotates every 30 s to the peer that has waited longest (BEP 3). Requests from a
+choked peer are dropped; a downloader that is choked keeps the connection (keep-alive each minute) and waits up to
+10 minutes for a slot, its piece going back to the queue. A seeder refuses a connection beyond 40 in total, 4 from
+one IP, or 8 still in the handshake; the whole BEP 3 handshake must arrive within 10 s, each message within 30 s of
+its first byte, and some message every 2 minutes. Upload rate, monthly volume, active hours and a ratio per file
+(bytes uploaded ÷ size) are local caps; outside its hours or over its monthly volume a seeder chokes everyone.
+
 ## 5. Verification
 
 1. The piece layer (from `hashes`) must hash to the root (zero-padded to a power of two) before any piece is used.

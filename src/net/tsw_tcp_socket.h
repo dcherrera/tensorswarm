@@ -6,7 +6,7 @@
  *
  * @status None
  * @issues None
- * @todo uTP (Phase 4).
+ * @todo None
  */
 
 #ifndef TSW_TCP_SOCKET_H
@@ -43,8 +43,12 @@ typedef struct {
 void tsw_peer_stream_init(tsw_peer_stream *stream, int fd);
 void tsw_peer_stream_free(tsw_peer_stream *stream);
 
+/** @return 1 when a message may be ready (bytes buffered or the socket readable), 0 on timeout, -1 on error. */
+int tsw_peer_stream_wait(tsw_peer_stream *stream, int timeout_ms);
+
 /**
- * Next complete message (its pointers stay valid until the next call).
+ * Next complete message (its pointers stay valid until the next call). timeout_ms bounds the whole message, not
+ * each read, so a peer cannot hold a connection by sending one byte per timeout.
  * @return 0, or -1 on timeout, close, read error or a malformed message.
  */
 int tsw_peer_stream_next(tsw_peer_stream *stream, size_t max_bitfield_bytes, int timeout_ms, tsw_wire_message *message);

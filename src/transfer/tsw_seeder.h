@@ -5,9 +5,11 @@
  * @brief Serves verified files and manifests to peers over TCP (BEP 3 + 10 + 52). A connection's BEP 3 handshake
  *        names what it wants: a file (its sha256 lookup key or truncated v2 infohash) or a manifest (K_man). File
  *        connections get the `tsw` record, a full bitfield, blocks and piece-layer hashes; every connection can fetch
- *        held manifests with `tsw_get`. One thread per connection, capped.
+ *        held manifests with `tsw_get`. One thread per connection. Caps (spec §9, tsw_seed_caps): connections in
+ *        total, per IP and still handshaking; a choker picks who is served; upload rate, monthly volume, ratio per
+ *        file and active hours are enforced; whole-handshake and whole-message deadlines stop slow senders.
  *
- * @status Phase 3: no choking algorithm or rate caps yet (Phase 4).
+ * @status None
  * @issues None
  * @todo Proof layers > 0 and base layer 0 (block proofs).
  */
@@ -19,6 +21,7 @@
 #include <stdint.h>
 
 #include "../record/tsw_file_record.h"
+#include "tsw_seed_caps.h"
 
 #define TSW_SEEDER_MAX_MANIFESTS 64
 
@@ -53,7 +56,28 @@ void tsw_served_file_close(tsw_served_file *served);
 /** Takes ownership of bytes (already parsed and validated by the caller) and fills id and key. */
 void tsw_served_manifest_set(tsw_served_manifest *served, uint8_t *bytes, size_t length);
 
-/** Accept loop on `listen_fd`; returns only on an accept error. */
-int tsw_seeder_run(const tsw_seed_set *set, int listen_fd, int max_connections);
+typedef struct tsw_seeder tsw_seeder;
+
+typedef struct {
+    uint64_t uploaded;               /* block and manifest bytes sent this session */
+    uint64_t monthly_uploaded;       /* this calendar month, across runs */
+    int      connections;            /* open now */
+    int      refused;                /* connections refused by a cap */
+    int      files_done;             /* files whose ratio target is met */
+} tsw_seeder_stats;
+
+/** @param monthly_path upload counter file (NULL: not kept). Serves at most caps->max_files files. @return NULL on OOM. */
+tsw_seeder *tsw_seeder_new(const tsw_seed_set *set, const tsw_seed_caps *caps, const char *monthly_path);
+
+/**
+ * Accept loop on `listen_fd`. @param stop_when_ratio_met return once every file met its ratio target (needs
+ * caps->ratio > 0). @return 0 when stopped that way, -1 on an accept error.
+ */
+int tsw_seeder_run(tsw_seeder *seeder, int listen_fd, int stop_when_ratio_met);
+
+void tsw_seeder_get_stats(tsw_seeder *seeder, tsw_seeder_stats *stats);
+
+/** Stops the connections (waits for them), saves the monthly counter, frees. NULL is a no-op. */
+void tsw_seeder_free(tsw_seeder *seeder);
 
 #endif
