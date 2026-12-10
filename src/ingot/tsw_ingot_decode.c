@@ -2,7 +2,8 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file tsw_ingot_decode.c
- * @brief Implementation of the streaming Ingot decode (pipe + decoder thread) and the header reader.
+ * @brief Implementation of the streaming Ingot decode (pipe + decoder thread, output placed by offset and read back)
+ *        and the header reader.
  *
  * @status None
  * @issues None
@@ -43,21 +44,46 @@ struct tsw_ingot_decoder {
     pthread_t          thread;
 };
 
-/* Decoder output: capped at the expected size, hashed here, written to the .decode file. */
-static int write_output(void *context, const void *bytes, size_t length) {
+/* The rebuilt file in order (the decoder places the bytes with write_at): capped at the expected size and hashed
+ * here, independently of the decoder. */
+static int observe_output(void *context, const void *bytes, size_t length) {
     tsw_ingot_decoder *decoder = context;
     if (decoder->written + length > decoder->expected_size) return -INGOT_ECORRUPT;
+    tsw_sha256_update(&decoder->sha, bytes, length);
+    decoder->written += length;
+    return 0;
+}
+
+/* Places decoded bytes in the .decode file; tensors decoded ahead of the output land at their offset. */
+static int write_output_at(void *context, uint64_t offset, const void *bytes, size_t length) {
+    tsw_ingot_decoder *decoder = context;
+    if (offset > decoder->expected_size || length > decoder->expected_size - offset) return -INGOT_ECORRUPT;
     const uint8_t *cursor = bytes;
-    size_t left = length;
-    while (left > 0) {
-        ssize_t wrote = write(decoder->output_fd, cursor, left);
+    while (length > 0) {
+        ssize_t wrote = pwrite(decoder->output_fd, cursor, length, (off_t)offset);
         if (wrote < 0 && errno == EINTR) continue;
         if (wrote <= 0) return -INGOT_EIO;
         cursor += wrote;
-        left -= (size_t)wrote;
+        offset += (uint64_t)wrote;
+        length -= (size_t)wrote;
     }
-    tsw_sha256_update(&decoder->sha, bytes, length);
-    decoder->written += length;
+    return 0;
+}
+
+/* Reads placed bytes back: match sources for later tensors (hash-checked by the decoder), and early tensors when
+ * the output reaches them. So nothing decoded is held in memory beyond one tensor's sources. */
+static int read_output_back(void *context, uint64_t offset, void *bytes, size_t length) {
+    tsw_ingot_decoder *decoder = context;
+    if (offset > decoder->expected_size || length > decoder->expected_size - offset) return -INGOT_ECORRUPT;
+    uint8_t *cursor = bytes;
+    while (length > 0) {
+        ssize_t got = pread(decoder->output_fd, cursor, length, (off_t)offset);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) return -INGOT_EIO;
+        cursor += got;
+        offset += (uint64_t)got;
+        length -= (size_t)got;
+    }
     return 0;
 }
 
@@ -67,8 +93,9 @@ static void *decode_thread(void *argument) {
     decoder->decode_result = ingot_input_open_fd(decoder->pipe_read, 1, &input);
     if (decoder->decode_result == 0) {
         decoder->pipe_read = -1;   /* the input owns it now */
-        ingot_stream_options options = { .threads = decoder->threads };
-        decoder->decode_result = ingot_stream_decode(input, write_output, decoder, &options, NULL);
+        ingot_stream_options options = { .threads = decoder->threads, .read_back = read_output_back, .read_back_ctx = decoder,
+                                         .write_at = write_output_at, .write_at_ctx = decoder };
+        decoder->decode_result = ingot_stream_decode(input, observe_output, decoder, &options, NULL);
     }
     ingot_input_close(input);   /* closes the pipe: a writer still feeding gets EPIPE */
     return NULL;
@@ -91,7 +118,7 @@ tsw_ingot_decoder *tsw_ingot_decoder_start(const char *output_path, const uint8_
     decoder->pipe_read = fds[0];
     decoder->pipe_write = fds[1];
     tsw_sha256_init(&decoder->sha);
-    decoder->output_fd = open(decoder->decode_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+    decoder->output_fd = open(decoder->decode_path, O_RDWR | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
     if (decoder->output_fd < 0 || pthread_create(&decoder->thread, NULL, decode_thread, decoder) != 0) {
         if (decoder->output_fd >= 0) {
             close(decoder->output_fd);
