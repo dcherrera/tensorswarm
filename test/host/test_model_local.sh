@@ -41,14 +41,14 @@ head -c 30000 /dev/urandom > "$MODEL/sub/tokenizer.json"
 ID=$(sed -n 's/^manifest //p' "$WORK/build.log")
 OTHER_ID=$(printf '%064d' 7)
 
-"$TSWARM" seed "$MODEL" --manifest "$WORK/model.tswm" --listen "$SEED_PORT" --no-dht > "$WORK/seed.log" 2>&1 & pids="$pids $!"
+"$TSWARM" seed "$MODEL" --manifest "$WORK/model.tswm" --listen "$SEED_PORT" --no-dht --no-lsd > "$WORK/seed.log" 2>&1 & pids="$pids $!"
 "$PROXY" "$FLIP_PORT" "$SEED_PORT" -1 > "$WORK/proxy.log" 2>&1 & pids="$pids $!"
 sleep 2
 check "seed: four files served (empty file needs no serving)" has "$WORK/seed.log" "seeding 4 files"
 
 get_model() {   # get_model <name> <args...>
     name=$1; shift
-    "$TSWARM" get "$@" -o "$WORK/$name" --no-dht --no-seed --state-dir "$WORK/state" > "$WORK/$name.log" 2>&1
+    "$TSWARM" get "$@" -o "$WORK/$name" --no-dht --no-lsd --no-seed --state-dir "$WORK/state" > "$WORK/$name.log" 2>&1
 }
 
 get_model peer "tswarm:m/$ID?p=127.0.0.1:$SEED_PORT"
@@ -104,19 +104,19 @@ SIZE=$(wc -c < "$MODEL/model.safetensors" | tr -d ' ')
 "$TSWARM" record "$MODEL/model.safetensors" > "$WORK/record.txt"
 ROOT=$(sed -n 's/^root //p' "$WORK/record.txt")
 INFOHASH=$(sed -n 's/^infohash_v2 //p' "$WORK/record.txt")
-"$TSWARM" get "tswarm:f/$SHA?s=$SIZE&r=$ROOT&p=127.0.0.1:$SEED_PORT" -o "$WORK/link.out" --no-dht --no-seed --state-dir "$WORK/state" > "$WORK/link.log" 2>&1
+"$TSWARM" get "tswarm:f/$SHA?s=$SIZE&r=$ROOT&p=127.0.0.1:$SEED_PORT" -o "$WORK/link.out" --no-dht --no-lsd --no-seed --state-dir "$WORK/state" > "$WORK/link.log" 2>&1
 check "file link: verified, root given" has "$WORK/link.log" "verified: .* root given"
-"$TSWARM" get "magnet:?xt=urn:btmh:1220$INFOHASH&xl=$SIZE&dn=test&x.pe=127.0.0.1:$SEED_PORT" -o "$WORK/magnet.out" --no-dht --no-seed \
+"$TSWARM" get "magnet:?xt=urn:btmh:1220$INFOHASH&xl=$SIZE&dn=test&x.pe=127.0.0.1:$SEED_PORT" -o "$WORK/magnet.out" --no-dht --no-lsd --no-seed \
     --state-dir "$WORK/state" > "$WORK/magnet.log" 2>&1
 check "magnet: record anchored by the infohash, verified" has "$WORK/magnet.log" "verified: .* root given"
 check "magnet: bytes equal" cmp -s "$MODEL/model.safetensors" "$WORK/magnet.out"
-"$TSWARM" get "magnet:?xt=urn:btmh:1220$(printf '%064d' 3)&xl=$SIZE&x.pe=127.0.0.1:$SEED_PORT" -o "$WORK/magnet_bad.out" --no-dht --no-seed \
+"$TSWARM" get "magnet:?xt=urn:btmh:1220$(printf '%064d' 3)&xl=$SIZE&x.pe=127.0.0.1:$SEED_PORT" -o "$WORK/magnet_bad.out" --no-dht --no-lsd --no-seed \
     --state-dir "$WORK/state" > "$WORK/magnet_bad.log" 2>&1
 check "magnet for a file the peer does not hold: refused" [ $? -ne 0 ]
 
 cp -R "$MODEL" "$WORK/changed"
 printf 'x' >> "$WORK/changed/config.json"
-"$TSWARM" seed "$WORK/changed" --manifest "$WORK/model.tswm" --listen $((BASE + 2)) --no-dht > "$WORK/changed_seed.log" 2>&1 & pids="$pids $!"
+"$TSWARM" seed "$WORK/changed" --manifest "$WORK/model.tswm" --listen $((BASE + 2)) --no-dht --no-lsd > "$WORK/changed_seed.log" 2>&1 & pids="$pids $!"
 sleep 2
 check "seed: a file that differs from the manifest is not served" has "$WORK/changed_seed.log" "differs config.json"
 

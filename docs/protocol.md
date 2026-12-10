@@ -100,7 +100,16 @@ piece but the last is exactly 16 KiB, the last holds the rest; `total_size` must
 downloader keeps the bytes only if their SHA-256 is the id, then parses the manifest (section 7); a peer that sends
 other bytes is dropped.
 
-### 4.4 Choking and seeder limits
+### 4.4 Peer exchange (BEP 11)
+
+Both sides advertise `m.ut_pex` (we ask for id 2) and, when they accept connections, their port as `p`. A seeder
+remembers, per file, each peer that told it `p` (address + `p`) for 30 minutes after it was last connected, and sends
+each PEX-capable peer of that file a `ut_pex` message at most once a minute: `added` / `added6` (compact, with
+`added.f` / `added6.f` flags) for peers not yet told, `dropped` / `dropped6` for peers no longer known. A downloader
+reads at most 50 peers per list (a malformed message is ignored), opens them during the download, and keeps one only if
+its `tsw` record names the same sha256, size and root. `--no-pex` turns both sides off.
+
+### 4.5 Choking and seeder limits
 
 A seeder unchokes a few interested peers (default 4 regular slots, ranked every 10 s by the rate we upload to them)
 plus one optimistic slot that rotates every 30 s to the peer that has waited longest (BEP 3). Requests from a
@@ -175,6 +184,16 @@ the most distinct networks is tried first. With a web seed, one piece is fetched
 claimed tree before any peer data is used; on a mismatch the peers are dropped and the download continues from web
 seeds. A root that fails the spot check or the final sha256 is written to `bad_roots` in the state directory and never
 used again.
+
+### 6.6 Local Service Discovery (BEP 14)
+
+On the LAN, `BT-SEARCH * HTTP/1.1` datagrams go to `239.192.152.143:6771` and `[ff15::efc0:988f]:6771` (TTL 1) with
+`Host`, `Port` (our TCP port), one `Infohash` line per key (40 hex: `K_file`, `K_v2`, `K_man`, up to 16 per datagram)
+and a random `cookie` that lets a node skip its own announces. A seeder announces what it holds at start and every
+5 minutes, and answers a search for a held key by announcing that key again (at most once per key per 10 s). A
+downloader announces the keys it wants and adds the sender of every announce for one of them as a peer; with no DHT
+and no other peer it waits 2 s for answers. Datagrams over 1,400 bytes, without `Port` or a key, or with a malformed
+known header are dropped. `--no-lsd` turns it off.
 
 ## 7. Manifest (a model = a set of files)
 

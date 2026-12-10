@@ -17,7 +17,8 @@
 #define HANDSHAKE_MAX_NODES 256
 
 int tsw_extended_handshake_encode(const tsw_file_record *record, uint32_t request_queue_depth,
-                                  const uint8_t (*manifest_ids)[32], int manifest_count, tsw_byte_buffer *out) {
+                                  const uint8_t (*manifest_ids)[32], int manifest_count, uint16_t listen_port,
+                                  tsw_byte_buffer *out) {
     if (manifest_count > TSW_HANDSHAKE_MAX_MANIFESTS) manifest_count = TSW_HANDSHAKE_MAX_MANIFESTS;
     tsw_bencode_writer writer;
     tsw_bencode_writer_init(&writer, out);
@@ -26,7 +27,13 @@ int tsw_extended_handshake_encode(const tsw_file_record *record, uint32_t reques
     tsw_bencode_begin_dict(&writer);
     tsw_bencode_write_key(&writer, "tsw_get");
     tsw_bencode_write_integer(&writer, TSW_GET_LOCAL_EXTENSION_ID);
+    tsw_bencode_write_key(&writer, "ut_pex");
+    tsw_bencode_write_integer(&writer, TSW_PEX_LOCAL_EXTENSION_ID);
     tsw_bencode_end(&writer);
+    if (listen_port) {
+        tsw_bencode_write_key(&writer, "p");
+        tsw_bencode_write_integer(&writer, listen_port);
+    }
     tsw_bencode_write_key(&writer, "reqq");
     tsw_bencode_write_integer(&writer, request_queue_depth);
     tsw_bencode_write_key(&writer, "tsw");
@@ -59,13 +66,19 @@ static int copy_hash_field(const tsw_bencode_document *document, long dict, cons
     return 0;
 }
 
+/* An integer field of dict in [low, high], or 0. */
+static int64_t bounded_integer(const tsw_bencode_document *document, long dict, const char *key, int64_t low, int64_t high) {
+    long value = tsw_bencode_dict_find(document, (size_t)dict, key);
+    if (value <= 0 || document->nodes[value].type != TSW_BENCODE_INTEGER) return 0;
+    int64_t integer = document->nodes[value].integer;
+    return integer >= low && integer <= high ? integer : 0;
+}
+
 static void decode_extension_ids(const tsw_bencode_document *document, tsw_extended_handshake *handshake) {
     long names = tsw_bencode_dict_find(document, 0, "m");
     if (names < 0 || document->nodes[names].type != TSW_BENCODE_DICT) return;
-    long id = tsw_bencode_dict_find(document, (size_t)names, "tsw_get");
-    if (id > 0 && document->nodes[id].type == TSW_BENCODE_INTEGER && document->nodes[id].integer > 0 &&
-        document->nodes[id].integer < 256)
-        handshake->tsw_get_id = (uint8_t)document->nodes[id].integer;
+    handshake->tsw_get_id = (uint8_t)bounded_integer(document, names, "tsw_get", 1, 255);
+    handshake->pex_id = (uint8_t)bounded_integer(document, names, "ut_pex", 1, 255);
 }
 
 static void decode_manifests(const tsw_bencode_document *document, long tsw, tsw_extended_handshake *handshake) {
@@ -88,6 +101,7 @@ int tsw_extended_handshake_decode(const uint8_t *body, size_t length, tsw_extend
     if (queue > 0 && nodes[queue].type == TSW_BENCODE_INTEGER && nodes[queue].integer > 0 && nodes[queue].integer < 100000)
         handshake->request_queue_depth = (uint32_t)nodes[queue].integer;
     decode_extension_ids(&document, handshake);
+    handshake->listen_port = (uint16_t)bounded_integer(&document, 0, "p", 1, 65535);
 
     long record = tsw_bencode_dict_find(&document, 0, "tsw");
     if (record < 0 || nodes[record].type != TSW_BENCODE_DICT) return 0;

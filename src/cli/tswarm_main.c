@@ -39,7 +39,7 @@ static int print_usage(void) {
             "       (get seeds what it downloaded until --seed-ratio, default 1.0; --no-seed exits at once)\n"
             "       tswarm dht lookup | node ...\n"
             "       tswarm manifest build | from-hf | show ...\n"
-            "DHT options: --no-dht  --dht-node HOST:PORT...  --no-public-bootstrap  --state-dir DIR\n"
+            "Discovery options: --no-dht  --dht-node HOST:PORT...  --no-public-bootstrap  --state-dir DIR  --no-lsd  --no-pex\n"
             "(state, incl. dht.dat, in ~/.tensorswarm by default)\n" TSWARM_SEED_OPTIONS_USAGE);
     return 2;
 }
@@ -111,7 +111,7 @@ static int resolve_magnet_record(tsw_fetch_request *request) {
     for (int i = 0; i < request->peer_count; i++) {
         tsw_peer_source source;
         uint8_t infohash[32];
-        int opened = tsw_peer_source_open(&source, request->peer_endpoints[i], first_link.hash, piece_count) == 0;
+        int opened = tsw_peer_source_open(&source, request->peer_endpoints[i], first_link.hash, piece_count, NULL) == 0;
         int matches = opened && source.remote.has_record && source.remote.record.size == request->size &&
                       tsw_file_record_infohash_v2(&source.remote.record, infohash) == 0 && memcmp(infohash, first_link.hash, 32) == 0;
         if (matches) {
@@ -185,9 +185,12 @@ static int run_get_command(int argc, char **argv) {
     tswarm_seed_options_init(&seed);
     if (parse_get_options(argc, argv, &request, peers, webs, &dht, &seed) != 0) return print_usage();
     request.download_rate = seed.caps.download_rate;
+    dht.listen_port = seed.no_seed ? 0 : (uint16_t)seed.port;
+    request.listen_port = dht.listen_port;
+    request.no_pex = !dht.pex_enabled;
     if (tswarm_dht_state_file(&dht, "bad_roots", bad_roots_path, sizeof bad_roots_path) == 0) request.bad_roots_path = bad_roots_path;
     if (strncmp(argv[2], "magnet:", 7) == 0) {
-        tswarm_dht_session *session = dht.enabled ? tswarm_dht_session_open(&dht) : NULL;
+        tswarm_dht_session *session = tswarm_discovery_enabled(&dht) ? tswarm_dht_session_open(&dht) : NULL;
         if (session) {   /* a magnet names only K_v2 */
             int count = 0;
             for (; count < request.peer_count; count++) snprintf(endpoints[count], sizeof endpoints[0], "%s", peers[count]);
@@ -197,7 +200,7 @@ static int run_get_command(int argc, char **argv) {
             tswarm_dht_session_close(session);
         }
         if (resolve_magnet_record(&request) != 0) return 1;
-    } else if (dht.enabled) {   /* peers given by address first, then holders found through the DHT */
+    } else if (tswarm_discovery_enabled(&dht)) {   /* peers given by address first, then holders found on the DHT / LAN */
         tsw_file_record record = { .size = request.size };
         memcpy(record.sha256, request.sha256, 32);
         memcpy(record.pieces_root, request.root, 32);

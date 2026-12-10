@@ -18,7 +18,14 @@
 #include <stdint.h>
 
 #include "../net/tsw_tcp_socket.h"
+#include "tsw_peer_pool.h"
 #include "tsw_rate_limiter.h"
+
+/** How we present ourselves to a peer. Zeroed: no listen port, PEX heard but not kept. */
+typedef struct {
+    uint16_t       listen_port;   /* told to the peer as `p` (0: we do not accept connections) */
+    tsw_peer_pool *pex_pool;      /* peers the peer tells us about (ut_pex) go here; NULL: ignored */
+} tsw_peer_source_options;
 #include "../wire/tsw_extended_handshake.h"
 
 typedef struct {
@@ -32,16 +39,19 @@ typedef struct {
     int                    unchoked;
     tsw_rate_limiter      *download_limiter;  /* shared download cap, NULL: none */
     int64_t                next_keepalive_ms;
+    tsw_peer_pool         *pex_pool;
     char                   endpoint[128];
 } tsw_peer_source;
 
 /**
- * Connects, handshakes with `key` (lookup key or truncated v2 infohash), says interested, and reads the opening
+ * Connects, handshakes with `key` (lookup key or truncated v2 infohash), sends our extended handshake when the peer
+ * supports BEP 10 (options may be NULL), says interested, and reads the opening
  * messages (record, bitfield, unchoke) for up to a few seconds. A peer that keeps us choked is still opened
  * (source->unchoked = 0): its upload slots may free up later.
  * @param piece_count pieces in the file (from its size). @return 0, or -1 with a reason on stderr.
  */
-int  tsw_peer_source_open(tsw_peer_source *source, const char *endpoint, const uint8_t key[20], uint64_t piece_count);
+int  tsw_peer_source_open(tsw_peer_source *source, const char *endpoint, const uint8_t key[20], uint64_t piece_count,
+                          const tsw_peer_source_options *options);
 void tsw_peer_source_close(tsw_peer_source *source);
 
 /** Fetches `count` piece-layer hashes (unverified) into layer. @return 0, or -1. */

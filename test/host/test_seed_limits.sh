@@ -42,12 +42,12 @@ ROOT=$("$TSWARM" record "$SOURCE" | sed -n 's/^root //p')
 
 get() {   # get <name> <port> <args...>
     name=$1; port=$2; shift 2
-    "$TSWARM" get "$SHA" --size "$SIZE" --root "$ROOT" -o "$WORK/$name.out" --peer "127.0.0.1:$port" --no-dht \
+    "$TSWARM" get "$SHA" --size "$SIZE" --root "$ROOT" -o "$WORK/$name.out" --peer "127.0.0.1:$port" --no-dht --no-lsd \
         --state-dir "$WORK/state" "$@" > "$WORK/$name.log" 2>&1
 }
 seed() {   # seed <name> <port> <args...> (background)
     name=$1; port=$2; shift 2
-    "$TSWARM" seed "$SOURCE" --listen "$port" --no-dht --state-dir "$WORK/state_$name" "$@" > "$WORK/$name.seed.log" 2>&1 &
+    "$TSWARM" seed "$SOURCE" --listen "$port" --no-dht --no-lsd --state-dir "$WORK/state_$name" "$@" > "$WORK/$name.seed.log" 2>&1 &
     pids="$pids $!"
 }
 
@@ -59,7 +59,7 @@ sleep 1
 check "flood: one IP keeps at most 4 of 60 connections" has "$WORK/flood_idle.txt" "open [0-4]$"
 "$FLOOD" "$P" 60 idle 10 > "$WORK/flood_hold.txt" & flood_pid=$!
 sleep 2
-"$TSWARM" get "$SHA" --size "$SIZE" --root "$ROOT" -o "$WORK/flood_get.out" --peer "[::1]:$P" --no-dht --no-seed \
+"$TSWARM" get "$SHA" --size "$SIZE" --root "$ROOT" -o "$WORK/flood_get.out" --peer "[::1]:$P" --no-dht --no-lsd --no-seed \
     --state-dir "$WORK/state" > "$WORK/flood_get.log" 2>&1
 check "flood: a peer from another address downloads during the flood" cmp -s "$SOURCE" "$WORK/flood_get.out"
 wait_bounded "$flood_pid" 30
@@ -97,7 +97,7 @@ for n in 1 2 3; do check "slots: downloader $n verified" cmp -s "$SOURCE" "$WORK
 
 # --- ratio: `seed --seed-ratio 1` exits after uploading the file once ---------------------------------------------
 P=$((BASE + 4))
-"$TSWARM" seed "$SOURCE" --listen "$P" --no-dht --state-dir "$WORK/state_ratio" --seed-ratio 1 > "$WORK/ratio.seed.log" 2>&1 &
+"$TSWARM" seed "$SOURCE" --listen "$P" --no-dht --no-lsd --state-dir "$WORK/state_ratio" --seed-ratio 1 > "$WORK/ratio.seed.log" 2>&1 &
 ratio_pid=$!; pids="$pids $ratio_pid"
 sleep 1
 get ratio "$P" --no-seed
@@ -111,7 +111,7 @@ seed origin "$P"
 sleep 1
 get leech "$P" --listen "$P2" & leech_pid=$!   # default: seed until ratio 1.0
 for i in 1 2 3 4 5 6 7 8 9 10; do has "$WORK/leech.log" "seeding 1 files" && break; sleep 1; done
-"$TSWARM" get "$SHA" --size "$SIZE" --root "$ROOT" -o "$WORK/second.out" --peer "127.0.0.1:$P2" --no-dht --no-seed \
+"$TSWARM" get "$SHA" --size "$SIZE" --root "$ROOT" -o "$WORK/second.out" --peer "127.0.0.1:$P2" --no-dht --no-lsd --no-seed \
     --state-dir "$WORK/state" > "$WORK/second.log" 2>&1
 check "get seeding: a second peer downloads from the first getter" cmp -s "$SOURCE" "$WORK/second.out"
 wait_bounded "$leech_pid" 30; leech_status=$?

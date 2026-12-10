@@ -29,7 +29,7 @@ head -c $((9 * 1024 * 1024 + 4321)) /dev/urandom > "$SOURCE"
 SIZE=$(wc -c < "$SOURCE" | tr -d ' ')
 SHA=$(shasum -a 256 "$SOURCE" | cut -d' ' -f1)
 ROOT=$("$TSWARM" record "$SOURCE" | sed -n 's/^root //p')
-LOCAL="--no-public-bootstrap --dht-node 127.0.0.1:$NODE1"
+LOCAL="--no-public-bootstrap --dht-node 127.0.0.1:$NODE1 --no-lsd"
 
 "$TSWARM" dht node --listen "$NODE1" --no-public-bootstrap --state-dir "$WORK/node1" > "$WORK/node1.log" 2>&1 & pids="$pids $!"
 "$TSWARM" dht node --listen "$NODE2" $LOCAL --state-dir "$WORK/node2" > "$WORK/node2.log" 2>&1 & pids="$pids $!"
@@ -43,7 +43,7 @@ check "seeder announced under K_v2" grep -q "announced K_v2 to [1-9]" "$WORK/see
 
 get() {   # get <name> <args...>
     name=$1; shift
-    "$TSWARM" get "$SHA" --size "$SIZE" -o "$WORK/$name.out" --no-seed --state-dir "$WORK/get" "$@" > "$WORK/$name.log" 2>&1
+    "$TSWARM" get "$SHA" --size "$SIZE" -o "$WORK/$name.out" --no-seed --no-lsd --state-dir "$WORK/get" "$@" > "$WORK/$name.log" 2>&1
 }
 same_as_source() { [ -f "$1" ] && [ "$(shasum -a 256 "$1" | cut -d' ' -f1)" = "$SHA" ]; }
 
@@ -60,7 +60,7 @@ check "with root: peer found under K_v2" grep -q "K_v2: 1 peers" "$WORK/with_roo
 get saved_nodes --no-public-bootstrap
 check "bootstrap from dht.dat alone: verified file" same_as_source "$WORK/saved_nodes.out"
 
-get no_dht --no-dht
+get no_dht --no-dht --no-lsd
 check "no DHT, no source: fails" [ ! -f "$WORK/no_dht.out" ]
 
 echo "test_dht_local: $checks checks, $failures failures"

@@ -36,7 +36,7 @@ ROOT=$("$TSWARM" record "$SOURCE" | sed -n 's/^root //p')
 OTHER_ROOT=$(head -c 5000000 /dev/urandom > "$WORK/other.bin"; "$TSWARM" record "$WORK/other.bin" | sed -n 's/^root //p')
 WEB="file://$SOURCE"
 
-"$TSWARM" seed "$SOURCE" --listen "$SEED_PORT" --no-dht > "$WORK/seed.log" 2>&1 & pids="$pids $!"
+"$TSWARM" seed "$SOURCE" --listen "$SEED_PORT" --no-dht --no-lsd > "$WORK/seed.log" 2>&1 & pids="$pids $!"
 "$PROXY" "$FLIP_PORT" "$SEED_PORT" 300 > "$WORK/proxy.log" 2>&1 & pids="$pids $!"
 "$PROXY" "$SLOW_PORT" "$SEED_PORT" 0 4 > "$WORK/slow_proxy.log" 2>&1 & pids="$pids $!"
 "$PROXY" "$EARLY_FLIP_PORT" "$SEED_PORT" 2 > "$WORK/early_proxy.log" 2>&1 & pids="$pids $!"   # flips before a fast web seed can finish
@@ -44,7 +44,7 @@ sleep 2
 
 get() {   # get <name> <args...>: runs tswarm get, output to $WORK/<name>.out, log to $WORK/<name>.log
     name=$1; shift
-    "$TSWARM" get "$SHA" --size "$SIZE" -o "$WORK/$name.out" --web-protocols =file --no-dht --no-seed --state-dir "$WORK/state" "$@" \
+    "$TSWARM" get "$SHA" --size "$SIZE" -o "$WORK/$name.out" --web-protocols =file --no-dht --no-lsd --no-seed --state-dir "$WORK/state" "$@" \
         > "$WORK/$name.log" 2>&1
 }
 same_as_source() { [ -f "$1" ] && [ "$(shasum -a 256 "$1" | cut -d' ' -f1)" = "$SHA" ]; }
@@ -78,13 +78,13 @@ get wrong_root --peer 127.0.0.1:$SEED_PORT --root "$OTHER_ROOT"
 check "wrong root: fails" [ ! -f "$WORK/wrong_root.out" ]
 check "wrong root: peer refused" log_has wrong_root "describes a different file"
 
-"$TSWARM" get "$SHA" --size $((SIZE - 1)) -o "$WORK/wrong_size.out" --peer 127.0.0.1:$SEED_PORT --no-dht --no-seed \
+"$TSWARM" get "$SHA" --size $((SIZE - 1)) -o "$WORK/wrong_size.out" --peer 127.0.0.1:$SEED_PORT --no-dht --no-lsd --no-seed \
     --state-dir "$WORK/state" > "$WORK/wrong_size.log" 2>&1
 check "wrong size: fails" [ ! -f "$WORK/wrong_size.out" ]
 
 # Kill -9 mid-download (pieces in flight through a slowed proxy), then resume from the `.part` state.
 pieces_done() { if [ -f "$1" ]; then tail -c +49 "$1" | od -An -tu1 | tr -s " " "\n" | grep -c "^1$"; else echo 0; fi; }
-"$TSWARM" get "$SHA" --size "$SIZE" -o "$WORK/killed.out" --no-seed --root "$ROOT" --peer 127.0.0.1:$SLOW_PORT --no-dht \
+"$TSWARM" get "$SHA" --size "$SIZE" -o "$WORK/killed.out" --no-seed --root "$ROOT" --peer 127.0.0.1:$SLOW_PORT --no-dht --no-lsd \
     --state-dir "$WORK/state" > "$WORK/killed_first.log" 2>&1 &
 killed_pid=$!
 waited=0
@@ -107,7 +107,7 @@ check "web seed, 6 streams: verified file" same_as_source "$WORK/web_streams.out
 head -c "$SIZE" /dev/urandom > "$WORK/impostor.bin"
 IMPOSTOR_SHA=$(shasum -a 256 "$WORK/impostor.bin" | cut -d' ' -f1)
 IMPOSTOR_ROOT=$("$TSWARM" record "$WORK/impostor.bin" | sed -n 's/^root //p')
-"$TSWARM" seed "$WORK/impostor.bin" --listen "$IMPOSTOR_SEED_PORT" --no-dht > "$WORK/impostor_seed.log" 2>&1 & pids="$pids $!"
+"$TSWARM" seed "$WORK/impostor.bin" --listen "$IMPOSTOR_SEED_PORT" --no-dht --no-lsd > "$WORK/impostor_seed.log" 2>&1 & pids="$pids $!"
 "$IMPERSONATE" "$IMPOSTOR_PORT" "$IMPOSTOR_SEED_PORT" "$IMPOSTOR_SHA" "$SHA" > "$WORK/impersonate.log" 2>&1 & pids="$pids $!"
 sleep 2
 get impostor --peer 127.0.0.1:$IMPOSTOR_PORT --web "$WEB"

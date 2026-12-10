@@ -354,6 +354,7 @@ static int fetch_record(model_get *get, const tsw_file_record *record, int has_r
                                   .peer_endpoints = peers, .peer_count = count, .web_urls = webs->pointers,
                                   .web_count = webs->count, .web_protocols = get->web_protocols,
                                   .web_streams = get->web_streams, .download_rate = get->seed.caps.download_rate,
+                                  .listen_port = get->dht.listen_port, .no_pex = !get->dht.pex_enabled,
                                   .verified_prefix = decoder ? tsw_ingot_decoder_feed : NULL, .verified_prefix_context = decoder };
     memcpy(request.sha256, record->sha256, 32);
     memcpy(request.root, record->pieces_root, 32);
@@ -470,7 +471,8 @@ int tswarm_get_model_command(int argc, char **argv) {
         free(get);
         return 2;
     }
-    if (get->dht.enabled) get->session = tswarm_dht_session_open(&get->dht);
+    get->dht.listen_port = get->seed.no_seed ? 0 : (uint16_t)get->seed.port;
+    if (tswarm_discovery_enabled(&get->dht)) get->session = tswarm_dht_session_open(&get->dht);
     tsw_manifest manifest;
     uint8_t id[32];
     size_t length = 0;

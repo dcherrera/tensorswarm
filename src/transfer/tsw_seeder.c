@@ -19,6 +19,7 @@
 #include "../wire/tsw_peer_id.h"
 #include "../net/tsw_clock.h"
 #include "tsw_choker.h"
+#include "../wire/tsw_pex_message.h"
 #include "tsw_rate_limiter.h"
 
 #include <errno.h>
@@ -40,6 +41,19 @@
 #define SEEDER_PIECE_LEVEL           8u      /* 4 MiB / 16 KiB = 2^8 leaves */
 #define SEEDER_REQUEST_QUEUE_DEPTH   250
 #define SEEDER_MAX_CONNECTIONS       TSW_CHOKER_MAX_PEERS
+#define SEEDER_KNOWN_PEERS           256
+#define SEEDER_KNOWN_KEEP_MS         (30 * 60 * 1000)   /* a peer is passed on for 30 min after it was last seen */
+#define SEEDER_PEX_INTERVAL_MS       60000              /* BEP 11: at most one PEX message a minute */
+
+/* A peer that told us the port it accepts connections on, for one file: what PEX passes on. */
+typedef struct {
+    int      used;
+    int      connected;
+    size_t   file_index;
+    uint8_t  ip[16];
+    uint16_t port;
+    int64_t  last_seen_ms;
+} seeder_known_peer;
 
 struct tsw_seeder {
     tsw_seed_set       set;
@@ -57,6 +71,7 @@ struct tsw_seeder {
     int                refused;
     uint64_t           uploaded;
     int                stopping;
+    seeder_known_peer  known[SEEDER_KNOWN_PEERS];
 };
 
 int tsw_served_file_open(const char *path, tsw_served_file *served) {
@@ -106,6 +121,13 @@ typedef struct {
     size_t                 file_index;
     const tsw_served_file *file;          /* the file of this connection, or NULL (manifest connection) */
     uint8_t                peer_get_id;   /* the peer's id for tsw_get, from its extended handshake */
+    uint8_t                peer_pex_id;   /* the peer's id for ut_pex; 0: it does not take PEX */
+    uint8_t                ip[16];        /* the peer's address (IPv4 mapped) */
+    uint16_t               listen_port;   /* the peer's `p`; 0: not told */
+    int                    known_slot;    /* its seeder->known entry, or -1 */
+    int64_t                next_pex_ms;
+    tsw_pex_peer           pex_sent[TSW_PEX_MAX_PEERS];   /* what this peer was told and not told dropped since */
+    int                    pex_sent_count;
     tsw_byte_buffer        out;
 } seeder_connection;
 
@@ -217,7 +239,7 @@ static int send_opening(seeder_connection *connection, int extensions) {
         tsw_byte_buffer body;
         tsw_byte_buffer_init(&body);
         int encoded = tsw_extended_handshake_encode(connection->file ? &connection->file->record : NULL,
-                                                    SEEDER_REQUEST_QUEUE_DEPTH, (const uint8_t (*)[32])ids, count, &body);
+                                                    SEEDER_REQUEST_QUEUE_DEPTH, (const uint8_t (*)[32])ids, count, 0, &body);
         if (encoded == 0) tsw_wire_append_extended(&connection->out, 0, body.bytes, body.length);
         tsw_byte_buffer_free(&body);
         if (encoded != 0) return -1;
@@ -264,11 +286,100 @@ static int handshake_with_peer(seeder_connection *connection, int *extensions) {
     return tsw_tcp_send_all(connection->fd, reply, sizeof reply, SEEDER_SEND_TIMEOUT_MS);
 }
 
+/* Records the peer (address + its listen port) for its file, so PEX can pass it on to others. */
+static void remember_peer(seeder_connection *connection, uint16_t listen_port) {
+    tsw_seeder *seeder = connection->seeder;
+    connection->listen_port = listen_port;
+    pthread_mutex_lock(&seeder->lock);
+    int match = -1, free_slot = -1, oldest = -1;
+    for (int i = 0; i < SEEDER_KNOWN_PEERS && match < 0; i++) {
+        const seeder_known_peer *known = &seeder->known[i];
+        if (!known->used) {
+            if (free_slot < 0) free_slot = i;
+        } else if (known->file_index == connection->file_index && known->port == listen_port &&
+                   memcmp(known->ip, connection->ip, 16) == 0) {
+            match = i;
+        } else if (!known->connected && (oldest < 0 || known->last_seen_ms < seeder->known[oldest].last_seen_ms)) {
+            oldest = i;   /* replaced when the table is full */
+        }
+    }
+    int slot = match >= 0 ? match : free_slot >= 0 ? free_slot : oldest;
+    if (slot >= 0) {
+        seeder->known[slot] = (seeder_known_peer){ 1, 1, connection->file_index, { 0 }, listen_port, tsw_clock_ms() };
+        memcpy(seeder->known[slot].ip, connection->ip, 16);
+        connection->known_slot = slot;
+    }
+    pthread_mutex_unlock(&seeder->lock);
+}
+
+static int pex_same(const tsw_pex_peer *a, const tsw_pex_peer *b) {
+    return a->port == b->port && memcmp(a->ip, b->ip, 16) == 0;
+}
+
+/* Under the lock: the peers to pass on to this connection now (same file, seen in the last 30 min, not itself). */
+static int pex_current(const seeder_connection *connection, tsw_pex_peer *current, int64_t now) {
+    static const uint8_t mapped[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
+    int count = 0;
+    for (int i = 0; i < SEEDER_KNOWN_PEERS && count < TSW_PEX_MAX_PEERS; i++) {
+        const seeder_known_peer *known = &connection->seeder->known[i];
+        if (!known->used || known->file_index != connection->file_index || i == connection->known_slot) continue;
+        if (!known->connected && now - known->last_seen_ms > SEEDER_KNOWN_KEEP_MS) continue;
+        tsw_pex_peer *peer = &current[count++];
+        memset(peer, 0, sizeof *peer);
+        memcpy(peer->ip, known->ip, 16);
+        peer->is_v6 = memcmp(known->ip, mapped, 12) != 0;
+        peer->port = known->port;
+        peer->flags = TSW_PEX_FLAG_REACHABLE;
+    }
+    return count;
+}
+
+/* Once a minute: tells a PEX-capable peer which peers were added or dropped since the last message. */
+static int send_pex(seeder_connection *connection) {
+    int64_t now = tsw_clock_ms();
+    if (!connection->peer_pex_id || connection->seeder->caps.no_pex || now < connection->next_pex_ms) return 0;
+    connection->next_pex_ms = now + SEEDER_PEX_INTERVAL_MS;
+    tsw_pex_peer current[TSW_PEX_MAX_PEERS];
+    pthread_mutex_lock(&connection->seeder->lock);
+    int current_count = pex_current(connection, current, now);
+    pthread_mutex_unlock(&connection->seeder->lock);
+    tsw_pex_message *message = calloc(1, sizeof *message);
+    if (!message) return -1;
+    for (int i = 0; i < current_count; i++) {
+        int sent = 0;
+        for (int j = 0; j < connection->pex_sent_count && !sent; j++) sent = pex_same(&current[i], &connection->pex_sent[j]);
+        if (!sent) message->added[message->added_count++] = current[i];
+    }
+    int kept = 0;
+    for (int j = 0; j < connection->pex_sent_count; j++) {
+        int still = 0;
+        for (int i = 0; i < current_count && !still; i++) still = pex_same(&current[i], &connection->pex_sent[j]);
+        if (still) connection->pex_sent[kept++] = connection->pex_sent[j];
+        else message->dropped[message->dropped_count++] = connection->pex_sent[j];
+    }
+    connection->pex_sent_count = kept;
+    for (int i = 0; i < message->added_count && connection->pex_sent_count < TSW_PEX_MAX_PEERS; i++)
+        connection->pex_sent[connection->pex_sent_count++] = message->added[i];
+    int result = 0;
+    if (message->added_count || message->dropped_count) {
+        tsw_byte_buffer body;
+        tsw_byte_buffer_init(&body);
+        result = tsw_pex_encode(message, &body);
+        if (result == 0) tsw_wire_append_extended(&connection->out, connection->peer_pex_id, body.bytes, body.length);
+        tsw_byte_buffer_free(&body);
+        if (result == 0) result = send_buffer(connection->fd, &connection->out);
+    }
+    free(message);
+    return result;
+}
+
 static int handle_message(seeder_connection *connection, const tsw_wire_message *message) {
     if (message->type == TSW_WIRE_EXTENDED && message->extended_id == 0) {
         tsw_extended_handshake remote;
-        if (tsw_extended_handshake_decode(message->payload, message->payload_length, &remote) == 0)
-            connection->peer_get_id = remote.tsw_get_id;
+        if (tsw_extended_handshake_decode(message->payload, message->payload_length, &remote) != 0) return 0;
+        connection->peer_get_id = remote.tsw_get_id;
+        connection->peer_pex_id = remote.pex_id;
+        if (connection->file && remote.listen_port && connection->known_slot < 0) remember_peer(connection, remote.listen_port);
         return 0;
     }
     if (message->type == TSW_WIRE_EXTENDED && message->extended_id == TSW_GET_LOCAL_EXTENSION_ID)
@@ -333,7 +444,7 @@ static void serve_connection(seeder_connection *connection) {
     size_t max_bitfield = connection->file ? (size_t)((tsw_file_record_piece_count(&connection->file->record) + 7) / 8) : 0;
     int64_t last_message = tsw_clock_ms();
     for (;;) {
-        if (connection->file && follow_choke_state(connection) != 0) break;
+        if (connection->file && (follow_choke_state(connection) != 0 || send_pex(connection) != 0)) break;
         if (!connection->file && connection->seeder->stopping) break;
         int ready = tsw_peer_stream_wait(&stream, SEEDER_POLL_MS);
         if (ready < 0 || (ready == 0 && tsw_clock_ms() - last_message > SEEDER_IDLE_TIMEOUT_MS)) break;
@@ -354,6 +465,10 @@ static void *connection_thread(void *argument) {
     close(connection->fd);
     pthread_mutex_lock(&seeder->lock);
     if (connection->choker_slot >= 0) tsw_choker_remove(&seeder->choker, connection->choker_slot);
+    if (connection->known_slot >= 0) {
+        seeder->known[connection->known_slot].connected = 0;
+        seeder->known[connection->known_slot].last_seen_ms = tsw_clock_ms();
+    }
     seeder->connection_ip_used[connection->ip_slot] = 0;
     seeder->connections--;
     pthread_cond_broadcast(&seeder->changed);
@@ -427,7 +542,9 @@ static void accept_connection(tsw_seeder *seeder, int fd, const struct sockaddr_
     seeder->connections++;
     seeder->handshaking++;
     pthread_mutex_unlock(&seeder->lock);
-    *connection = (seeder_connection){ .seeder = seeder, .set = &seeder->set, .fd = fd, .ip_slot = slot, .choker_slot = -1 };
+    *connection = (seeder_connection){ .seeder = seeder, .set = &seeder->set, .fd = fd, .ip_slot = slot, .choker_slot = -1,
+                                       .known_slot = -1 };
+    memcpy(connection->ip, key, 16);
     pthread_t thread;
     if (pthread_create(&thread, NULL, connection_thread, connection) != 0) {
         pthread_mutex_lock(&seeder->lock);

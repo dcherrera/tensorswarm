@@ -12,6 +12,9 @@
 #include "tsw_peer_source.h"
 #include "../wire/tsw_peer_id.h"
 #include "../net/tsw_clock.h"
+#include "../wire/tsw_pex_message.h"
+
+#include <arpa/inet.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,6 +28,21 @@
 #define PEER_PIECE_LEVEL          8u
 #define PEER_DEFAULT_QUEUE        64u
 
+/* Peers a `ut_pex` message adds go to the pool (a malformed one is ignored, as BEP 11 allows). */
+static void take_pex(tsw_peer_source *source, const tsw_wire_message *message) {
+    tsw_pex_message *pex = malloc(sizeof *pex);
+    if (pex && tsw_pex_decode(message->payload, message->payload_length, pex) == 0) {
+        for (int i = 0; i < pex->added_count; i++) {
+            char host[INET6_ADDRSTRLEN], endpoint[128];
+            const tsw_pex_peer *peer = &pex->added[i];
+            inet_ntop(peer->is_v6 ? AF_INET6 : AF_INET, peer->is_v6 ? peer->ip : peer->ip + 12, host, sizeof host);
+            snprintf(endpoint, sizeof endpoint, peer->is_v6 ? "[%s]:%u" : "%s:%u", host, peer->port);
+            tsw_peer_pool_add(source->pex_pool, endpoint, 0);
+        }
+    }
+    free(pex);
+}
+
 /* Applies have / bitfield / choke / unchoke; returns 0, or -1 on a bad bitfield. */
 static int apply_state_message(tsw_peer_source *source, const tsw_wire_message *message) {
     if (message->type == TSW_WIRE_CHOKE) source->unchoked = 0;
@@ -36,6 +54,8 @@ static int apply_state_message(tsw_peer_source *source, const tsw_wire_message *
         memcpy(source->bitfield, message->payload, source->bitfield_bytes);
     } else if (message->type == TSW_WIRE_EXTENDED && message->extended_id == 0) {
         tsw_extended_handshake_decode(message->payload, message->payload_length, &source->remote);
+    } else if (message->type == TSW_WIRE_EXTENDED && message->extended_id == TSW_PEX_LOCAL_EXTENSION_ID && source->pex_pool) {
+        take_pex(source, message);
     }
     return 0;
 }
@@ -66,7 +86,7 @@ int tsw_peer_source_wait_unchoked(tsw_peer_source *source, int timeout_ms) {
     return read_until_unchoked(source, timeout_ms);
 }
 
-static int exchange_handshakes(tsw_peer_source *source, const uint8_t key[20]) {
+static int exchange_handshakes(tsw_peer_source *source, const uint8_t key[20], uint16_t listen_port) {
     uint8_t peer_id[20], ours[TSW_WIRE_HANDSHAKE_SIZE], theirs[TSW_WIRE_HANDSHAKE_SIZE];
     tsw_wire_handshake handshake;
     if (tsw_peer_id_generate(peer_id) != 0) return -1;
@@ -74,11 +94,22 @@ static int exchange_handshakes(tsw_peer_source *source, const uint8_t key[20]) {
     if (tsw_tcp_send_all(source->fd, ours, sizeof ours, PEER_CONNECT_TIMEOUT_MS) != 0) return -1;
     if (tsw_tcp_receive_exact(source->fd, theirs, sizeof theirs, PEER_CONNECT_TIMEOUT_MS) != 0) return -1;
     if (tsw_wire_handshake_decode(theirs, &handshake) != 0 || memcmp(handshake.infohash, key, 20) != 0) return -1;
-    return 0;
+    if (!tsw_wire_handshake_supports_extensions(&handshake)) return 0;
+    tsw_byte_buffer body, out;   /* our BEP 10 handshake: `p` and m.ut_pex let the peer tell others about us */
+    tsw_byte_buffer_init(&body);
+    tsw_byte_buffer_init(&out);
+    int result = tsw_extended_handshake_encode(NULL, 0, NULL, 0, listen_port, &body);
+    if (result == 0) tsw_wire_append_extended(&out, 0, body.bytes, body.length);
+    if (result == 0) result = out.out_of_memory ? -1 : tsw_tcp_send_all(source->fd, out.bytes, out.length, PEER_CONNECT_TIMEOUT_MS);
+    tsw_byte_buffer_free(&body);
+    tsw_byte_buffer_free(&out);
+    return result;
 }
 
-int tsw_peer_source_open(tsw_peer_source *source, const char *endpoint, const uint8_t key[20], uint64_t piece_count) {
+int tsw_peer_source_open(tsw_peer_source *source, const char *endpoint, const uint8_t key[20], uint64_t piece_count,
+                         const tsw_peer_source_options *options) {
     memset(source, 0, sizeof *source);
+    source->pex_pool = options ? options->pex_pool : NULL;
     snprintf(source->endpoint, sizeof source->endpoint, "%s", endpoint);
     source->piece_count = piece_count;
     source->bitfield_bytes = (size_t)((piece_count + 7) / 8);
@@ -90,7 +121,7 @@ int tsw_peer_source_open(tsw_peer_source *source, const char *endpoint, const ui
         return -1;
     }
     source->fd = tsw_tcp_connect(host, port, PEER_CONNECT_TIMEOUT_MS);
-    if (source->fd < 0 || exchange_handshakes(source, key) != 0) {
+    if (source->fd < 0 || exchange_handshakes(source, key, options ? options->listen_port : 0) != 0) {
         fprintf(stderr, "tswarm: peer %s: no connection or handshake refused\n", endpoint);
         return -1;
     }
