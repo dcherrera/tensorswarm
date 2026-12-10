@@ -16,9 +16,9 @@ for run in original ingot; do
     /usr/bin/time -v build/tswarm get "tswarm:m/$ID?p=$PEER" -o "$OUT/$run" --no-dht --state-dir "$OUT/state" $extra \
         > "$OUT/$run.log" 2>&1
     echo "$run: exit $? in $(( $(date +%s) - start )) s, $(grep 'Maximum resident' "$OUT/$run.log")"
-    (cd "$OUT/$run" && sha256sum *     grep -E "^manifest from|^verified" "$OUT/$run.log"   # the job scratch dir is not readable afterwards
+    (cd "$OUT/$run" && sha256sum * | sort -k2) > "$OUT/$run.sha256"
+    grep -E "^manifest from|^verified" "$OUT/$run.log"   # the job scratch dir is not readable afterwards
     cat "$OUT/$run.sha256"
-| sort -k2) > "$OUT/$run.sha256"
 done
 echo "sha256 files equal across runs: $(cmp -s "$OUT/original.sha256" "$OUT/ingot.sha256" && echo yes || echo NO)"
 start=$(date +%s)
