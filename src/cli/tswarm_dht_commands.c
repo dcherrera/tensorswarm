@@ -51,6 +51,12 @@ int tswarm_dht_parse_option(int argc, char **argv, int *index, tswarm_dht_option
     else if (strcmp(option, "--no-pex") == 0) options->pex_enabled = 0;
     else if (strcmp(option, "--no-utp") == 0) options->utp_enabled = 0;
     else if (strcmp(option, "--utp-only") == 0) options->utp_only = 1;
+    else if (strcmp(option, "--map-port") == 0) options->map_port = 1;
+    else if (strcmp(option, "--nat-gateway") == 0 || strcmp(option, "--upnp-ssdp") == 0) {
+        if (*index + 1 >= argc) return -1;
+        if (option[2] == 'n') options->nat_gateway = argv[++*index];
+        else options->upnp_target = argv[++*index];
+    }
     else if (strcmp(option, "--lsd-port") == 0) {
         long port = *index + 1 < argc ? strtol(argv[++*index], NULL, 10) : 0;
         if (port <= 0 || port > 65535) return -1;
@@ -217,12 +223,13 @@ static void *announcer_thread(void *argument) {
     }
 }
 
-tsw_dht_runner *tswarm_dht_start_announcer(tswarm_dht_options *options, const tswarm_dht_announce_list *list, uint16_t port) {
+tsw_dht_runner *tswarm_dht_start_announcer(tswarm_dht_options *options, const tswarm_dht_announce_list *list, uint16_t port,
+                                           uint16_t announce_port) {
     announcer *state = malloc(sizeof *state);
     if (!state) return NULL;
     state->runner = open_runner(options, port, 0);
     state->list = *list;
-    state->port = port;
+    state->port = announce_port;
     pthread_t thread;
     if (!state->runner || pthread_create(&thread, NULL, announcer_thread, state) != 0) {
         if (state->runner) tsw_dht_runner_stop(state->runner);

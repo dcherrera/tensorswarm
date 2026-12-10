@@ -33,6 +33,9 @@ typedef struct {
     int         pex_enabled;                     /* --no-pex clears (BEP 11) */
     int         utp_enabled;                     /* --no-utp clears (BEP 29: uTP when TCP fails, and on the listen port) */
     int         utp_only;                        /* --utp-only: connect to peers over uTP only */
+    int         map_port;                        /* --map-port: PCP / NAT-PMP / UPnP mapping of the listen port */
+    const char *nat_gateway;                     /* --nat-gateway IP[:PORT] (default: the default gateway) */
+    const char *upnp_target;                     /* --upnp-ssdp IP:PORT (tests; default: the SSDP group) */
     uint16_t    listen_port;                     /* the port put in LSD announces and handshakes (set by the caller) */
     char        state_dir_buffer[4096];
 } tswarm_dht_options;
@@ -81,9 +84,11 @@ typedef struct {
 /** Adds K_file and K_v2 of a record (ignored when the list is full). */
 void tswarm_dht_add_file_keys(tswarm_dht_announce_list *list, const tsw_file_record *record);
 
-/** Starts a full DHT node on `port` that announces every key of the list every 30 minutes (for the life of the
- *  process). @return the node (its UDP port can carry uTP), or NULL. */
-tsw_dht_runner *tswarm_dht_start_announcer(tswarm_dht_options *options, const tswarm_dht_announce_list *list, uint16_t port);
+/** Starts a full DHT node on UDP `port` that announces every key of the list, with announce_port (the port peers
+ *  reach us on: a mapped one may differ), every 30 minutes for the life of the process.
+ *  @return the node (its UDP port can carry uTP), or NULL. */
+tsw_dht_runner *tswarm_dht_start_announcer(tswarm_dht_options *options, const tswarm_dht_announce_list *list, uint16_t port,
+                                           uint16_t announce_port);
 
 /** uTP for outgoing connections on a free UDP port. @return the engine, or NULL (off, or it could not start). */
 tsw_utp *tswarm_utp_open_client(const tswarm_dht_options *options);

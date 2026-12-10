@@ -10,9 +10,11 @@
  */
 
 #include "tswarm_seed_options.h"
+#include "../nat/tsw_port_mapper.h"
 #include "../net/tsw_tcp_socket.h"
 #include "../transfer/tsw_choker.h"
 
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -72,8 +74,9 @@ int tswarm_seed_parse_option(int argc, char **argv, int *index, tswarm_seed_opti
     return result == 0 ? 1 : -1;
 }
 
-/* @return the announcing DHT node (its port carries uTP too), or NULL. */
-static tsw_dht_runner *announce_set(tswarm_dht_options *dht, const tsw_seed_set *set, uint16_t port) {
+/* port: the local listen port (DHT socket, LSD); announce_port: the one peers reach us on (mapped). @return the
+ * announcing DHT node (its port carries uTP too), or NULL. */
+static tsw_dht_runner *announce_set(tswarm_dht_options *dht, const tsw_seed_set *set, uint16_t port, uint16_t announce_port) {
     tswarm_dht_announce_list *list = calloc(1, sizeof *list);
     if (!list) return NULL;
     for (size_t i = 0; i < set->manifest_count && list->count < TSWARM_DHT_MAX_ANNOUNCE; i++) {
@@ -81,7 +84,7 @@ static tsw_dht_runner *announce_set(tswarm_dht_options *dht, const tsw_seed_set 
         snprintf(list->labels[list->count++], sizeof list->labels[0], "K_man");
     }
     for (size_t i = 0; i < set->file_count; i++) tswarm_dht_add_file_keys(list, &set->files[i].record);
-    tsw_dht_runner *runner = dht->enabled ? tswarm_dht_start_announcer(dht, list, port) : NULL;
+    tsw_dht_runner *runner = dht->enabled ? tswarm_dht_start_announcer(dht, list, port, announce_port) : NULL;
     if (dht->enabled && !runner) fprintf(stderr, "tswarm: DHT unavailable; seeding to peers that know this address only\n");
     if (dht->lsd_enabled && tswarm_lsd_start_holder(dht, list, port) != 0)
         fprintf(stderr, "tswarm: not announcing on the LAN (LSD unavailable)\n");
@@ -90,6 +93,35 @@ static tsw_dht_runner *announce_set(tswarm_dht_options *dht, const tsw_seed_set 
 }
 
 static int utp_accept(void *context, struct sockaddr_storage *from) { return tsw_utp_accept(context, from); }
+
+#define MAPPING_WAIT_MS 15000
+
+static volatile sig_atomic_t stop_requested;
+static void request_stop(int signal_number) { (void)signal_number; stop_requested = 1; }
+
+/* --map-port: maps the listen port, prints the result and catches SIGINT / SIGTERM so the mapping is deleted on
+ * exit. @return the mapper (NULL: off); *announce_port becomes the external TCP port when one was mapped. */
+static tsw_port_mapper *start_port_mapping(const tswarm_dht_options *dht, uint16_t port, uint16_t *announce_port) {
+    *announce_port = port;
+    if (!dht->map_port) return NULL;
+    tsw_port_mapper_config config = { .port = port, .gateway = dht->nat_gateway, .ssdp_target = dht->upnp_target };
+    tsw_port_mapper *mapper = tsw_port_mapper_start(&config);
+    if (!mapper) return NULL;
+    static const char *const methods[] = { "none", "PCP", "NAT-PMP", "UPnP" };
+    tsw_port_mapper_status status;
+    if (tsw_port_mapper_wait(mapper, MAPPING_WAIT_MS, &status)) {
+        printf("port mapping: %s, external %s TCP %u, UDP %u, lifetime %u s\n", methods[status.method],
+               status.external_ip[0] ? status.external_ip : "(address not given)", status.external_tcp_port,
+               status.external_udp_port, status.lifetime);
+        *announce_port = status.external_tcp_port;
+    } else {
+        printf("port mapping: none (no PCP, NAT-PMP or UPnP gateway mapped port %u; retrying every 5 minutes)\n", port);
+    }
+    fflush(stdout);
+    signal(SIGINT, request_stop);
+    signal(SIGTERM, request_stop);
+    return mapper;
+}
 
 int tswarm_seed_serve(tswarm_seed_options *options, tswarm_dht_options *dht, const tsw_seed_set *set, int stop_when_ratio_met) {
     int listen_fd = tsw_tcp_listen((uint16_t)options->port);
@@ -110,7 +142,10 @@ int tswarm_seed_serve(tswarm_seed_options *options, tswarm_dht_options *dht, con
     if (options->caps.ratio > 0) printf(" until ratio %.2f", options->caps.ratio);
     printf("\n");
     fflush(stdout);
-    tsw_dht_runner *runner = tswarm_discovery_enabled(dht) ? announce_set(dht, set, (uint16_t)options->port) : NULL;
+    uint16_t announce_port;
+    tsw_port_mapper *mapper = start_port_mapping(dht, (uint16_t)options->port, &announce_port);
+    if (mapper) tsw_seeder_set_stop_flag(seeder, &stop_requested);
+    tsw_dht_runner *runner = tswarm_discovery_enabled(dht) ? announce_set(dht, set, (uint16_t)options->port, announce_port) : NULL;
     tsw_seed_listener listeners[2] = { tsw_seed_tcp_listener(&listen_fd) };
     tsw_utp *utp = tswarm_utp_open_listener(dht, runner, (uint16_t)options->port);
     if (utp) listeners[1] = (tsw_seed_listener){ tsw_utp_accept_poll_fd(utp), utp_accept, utp };
@@ -121,7 +156,9 @@ int tswarm_seed_serve(tswarm_seed_options *options, tswarm_dht_options *dht, con
     printf("seeding %s: %llu bytes uploaded, %d of %zu files at their ratio, %d connections refused by caps\n",
            result == 0 ? "done" : "stopped", (unsigned long long)stats.uploaded, stats.files_done, set->file_count,
            stats.refused);
-    if (result != 0) fprintf(stderr, "tswarm: accept failed; seeding stopped\n");
+    if (result < 0) fprintf(stderr, "tswarm: accept failed; seeding stopped\n");
+    tsw_port_mapper_stop(mapper);   /* deletes the mappings */
+    if (result == 1) return 0;      /* stopped by a signal: exit without waiting for open connections */
     tsw_seeder_free(seeder);
     if (runner) tsw_dht_runner_set_foreign_receiver(runner, NULL, NULL);
     tsw_utp_stop(utp);
