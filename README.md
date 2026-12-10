@@ -22,6 +22,9 @@ C11, no dependencies beyond libc and the curl command. Runs on x86-64-v2 (no AVX
     tswarm get <sha256> --size N -o PATH \
         [--root HEX] [--peer HOST:PORT]... [--web URL]... [--web-streams N]
     tswarm dht lookup <sha256>                 # holders on the DHT, with lookup time and traffic
+    tswarm manifest from-hf <org/name> [REV] [--local DIR] -o M   # manifest of a Hugging Face repo
+    tswarm manifest build <dir> --licence SPDX -o M               # manifest of a local model directory
+    tswarm manifest show M                                        # id, link, licence, files
 
 `get` looks the file up on the DHT and `seed` announces it there (every 30 minutes) unless `--no-dht` is given;
 state (`dht.dat`, `bad_roots`) lives in `~/.tensorswarm/` (`--state-dir`).

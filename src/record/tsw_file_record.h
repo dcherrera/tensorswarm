@@ -33,6 +33,9 @@ typedef struct {
  */
 int tsw_file_record_compute(const char *path, tsw_file_record *record, tsw_byte_buffer *piece_layer_out);
 
+/** Record of bytes in memory. @return 0, -2 empty, -3 out of memory. */
+int tsw_file_record_compute_bytes(const uint8_t *data, size_t length, tsw_file_record *record);
+
 /** Appends the canonical info dict (bencoded) for the record. @return 0, or -1 on encode failure. */
 int tsw_file_record_encode_info_dict(const tsw_file_record *record, tsw_byte_buffer *output);
 
