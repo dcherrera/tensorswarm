@@ -573,21 +573,33 @@ static int review_caps(tsw_seeder *seeder) {
     return all_done;
 }
 
-int tsw_seeder_run(tsw_seeder *seeder, int listen_fd, int stop_when_ratio_met) {
+static int tcp_accept(void *context, struct sockaddr_storage *from) {
+    socklen_t length = sizeof *from;
+    int fd = accept(*(int *)context, (struct sockaddr *)from, &length);
+    if (fd >= 0) return fd;
+    return errno == EINTR || errno == ECONNABORTED || errno == EAGAIN || errno == EMFILE || errno == ENFILE ? -1 : -2;
+}
+
+tsw_seed_listener tsw_seed_tcp_listener(int *listen_fd) { return (tsw_seed_listener){ *listen_fd, tcp_accept, listen_fd }; }
+
+#define SEEDER_MAX_LISTENERS 4
+
+int tsw_seeder_run(tsw_seeder *seeder, const tsw_seed_listener *listeners, int listener_count, int stop_when_ratio_met) {
+    if (listener_count < 1 || listener_count > SEEDER_MAX_LISTENERS) return -1;
     for (;;) {
         if (review_caps(seeder) && stop_when_ratio_met) return 0;
-        struct pollfd watch = { listen_fd, POLLIN, 0 };
-        int ready = poll(&watch, 1, SEEDER_POLL_MS);
+        struct pollfd watch[SEEDER_MAX_LISTENERS];
+        for (int i = 0; i < listener_count; i++) watch[i] = (struct pollfd){ listeners[i].poll_fd, POLLIN, 0 };
+        int ready = poll(watch, (nfds_t)listener_count, SEEDER_POLL_MS);
         if (ready < 0 && errno != EINTR) return -1;
-        if (ready <= 0) continue;
-        struct sockaddr_storage address;
-        socklen_t address_length = sizeof address;
-        int fd = accept(listen_fd, (struct sockaddr *)&address, &address_length);
-        if (fd < 0) {
-            if (errno == EINTR || errno == ECONNABORTED || errno == EAGAIN || errno == EMFILE || errno == ENFILE) continue;
-            return -1;
+        for (int i = 0; ready > 0 && i < listener_count; i++) {
+            if (!(watch[i].revents & POLLIN)) continue;
+            struct sockaddr_storage address;
+            memset(&address, 0, sizeof address);
+            int fd = listeners[i].accept(listeners[i].context, &address);
+            if (fd == -2) return -1;
+            if (fd >= 0) accept_connection(seeder, fd, &address);
         }
-        accept_connection(seeder, fd, &address);
     }
 }
 

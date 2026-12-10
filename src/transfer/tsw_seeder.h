@@ -2,8 +2,8 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file tsw_seeder.h
- * @brief Serves verified files and manifests to peers over TCP (BEP 3 + 10 + 52). A connection's BEP 3 handshake
- *        names what it wants: a file (its sha256 lookup key or truncated v2 infohash) or a manifest (K_man). File
+ * @brief Serves verified files and manifests to peers over TCP and uTP (BEP 3 + 10 + 52; 29), from any listener
+ *        that yields stream fds. A connection's BEP 3 handshake names what it wants: a file (its sha256 lookup key or truncated v2 infohash) or a manifest (K_man). File
  *        connections get the `tsw` record, a full bitfield, blocks and piece-layer hashes; every connection can fetch
  *        held manifests with `tsw_get`. One thread per connection. Caps (spec §9, tsw_seed_caps): connections in
  *        total, per IP and still handshaking; a choker picks who is served; upload rate, monthly volume, ratio per
@@ -19,6 +19,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/socket.h>
 
 #include "../record/tsw_file_record.h"
 #include "tsw_seed_caps.h"
@@ -69,11 +70,22 @@ typedef struct {
 /** @param monthly_path upload counter file (NULL: not kept). Serves at most caps->max_files files. @return NULL on OOM. */
 tsw_seeder *tsw_seeder_new(const tsw_seed_set *set, const tsw_seed_caps *caps, const char *monthly_path);
 
+/** A source of incoming connections: when poll_fd is readable, accept gives a stream fd and the peer address.
+ *  accept returns the fd, -1 when there is nothing to take now, -2 on a fatal error. */
+typedef struct {
+    int   poll_fd;
+    int (*accept)(void *context, struct sockaddr_storage *from);
+    void *context;
+} tsw_seed_listener;
+
+/** A TCP listener for tsw_seeder_run; listen_fd must outlive the run. */
+tsw_seed_listener tsw_seed_tcp_listener(int *listen_fd);
+
 /**
- * Accept loop on `listen_fd`. @param stop_when_ratio_met return once every file met its ratio target (needs
- * caps->ratio > 0). @return 0 when stopped that way, -1 on an accept error.
+ * Accept loop over the listeners (TCP, uTP). @param stop_when_ratio_met return once every file met its ratio target
+ * (needs caps->ratio > 0). @return 0 when stopped that way, -1 on a fatal accept error.
  */
-int tsw_seeder_run(tsw_seeder *seeder, int listen_fd, int stop_when_ratio_met);
+int tsw_seeder_run(tsw_seeder *seeder, const tsw_seed_listener *listeners, int listener_count, int stop_when_ratio_met);
 
 void tsw_seeder_get_stats(tsw_seeder *seeder, tsw_seeder_stats *stats);
 

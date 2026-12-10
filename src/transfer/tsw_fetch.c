@@ -592,7 +592,8 @@ int tsw_fetch_run(const tsw_fetch_request *request, tsw_fetch_report *report) {
     tsw_rate_limiter_init(&job.download_limiter, request->download_rate);
     tsw_peer_pool_init(&job.pex_pool);
     tsw_file_record_lookup_key(request->sha256, job.key);
-    job.peer_options = (tsw_peer_source_options){ request->listen_port, request->no_pex ? NULL : &job.pex_pool };
+    job.peer_options = (tsw_peer_source_options){ request->listen_port, request->no_pex ? NULL : &job.pex_pool, request->utp,
+                                                  request->utp_only };
     int result = run_job(&job);
     tsw_peer_pool_destroy(&job.pex_pool);
     tsw_rate_limiter_destroy(&job.download_limiter);

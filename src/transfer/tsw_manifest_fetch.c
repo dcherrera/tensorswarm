@@ -103,14 +103,15 @@ static int fetch_pieces(int fd, tsw_peer_stream *stream, uint8_t remote_id, cons
     return 0;
 }
 
-int tsw_manifest_fetch(const char *endpoint, const uint8_t id[32], tsw_byte_buffer *out) {
+int tsw_manifest_fetch(const char *endpoint, const uint8_t id[32], tsw_utp *utp, int utp_only, tsw_byte_buffer *out) {
     char host[100];
     uint16_t port;
     uint8_t key[20];
     out->length = 0;
     tsw_manifest_lookup_key(id, key);
     if (tsw_tcp_parse_endpoint(endpoint, host, sizeof host, &port) != 0) return -1;
-    int fd = tsw_tcp_connect(host, port, FETCH_CONNECT_TIMEOUT_MS);
+    int fd = utp && utp_only ? -1 : tsw_tcp_connect(host, port, FETCH_CONNECT_TIMEOUT_MS);
+    if (fd < 0 && utp) fd = tsw_utp_connect(utp, host, port, FETCH_CONNECT_TIMEOUT_MS);
     if (fd < 0) return -1;
     int result = send_handshakes(fd, key);
     tsw_peer_stream stream;

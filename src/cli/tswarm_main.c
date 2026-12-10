@@ -40,6 +40,7 @@ static int print_usage(void) {
             "       tswarm dht lookup | node ...\n"
             "       tswarm manifest build | from-hf | show ...\n"
             "Discovery options: --no-dht  --dht-node HOST:PORT...  --no-public-bootstrap  --state-dir DIR  --no-lsd  --no-pex\n"
+            "Transport options: --no-utp  --utp-only\n"
             "(state, incl. dht.dat, in ~/.tensorswarm by default)\n" TSWARM_SEED_OPTIONS_USAGE);
     return 2;
 }
@@ -210,8 +211,11 @@ static int run_get_command(int argc, char **argv) {
         for (int i = 0; i < count; i++) peers[i] = endpoints[i];
         request.peer_count = count;
     }
+    request.utp = tswarm_utp_open_client(&dht);
+    request.utp_only = dht.utp_only;
     tsw_fetch_report report;
     int result = tsw_fetch_run(&request, &report);
+    tsw_utp_stop(request.utp);
     printf("%s: %llu bytes from peers, %llu from web seeds, %llu pieces reused, %d sources dropped, root %s\n",
            result == 0 ? "verified" : "failed", (unsigned long long)report.bytes_from_peers,
            (unsigned long long)report.bytes_from_web, (unsigned long long)report.pieces_reused, report.sources_dropped,

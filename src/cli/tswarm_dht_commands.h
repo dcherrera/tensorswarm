@@ -15,7 +15,9 @@
 
 #include <stdint.h>
 
+#include "../dht/tsw_dht_runner.h"
 #include "../record/tsw_file_record.h"
+#include "../utp/tsw_utp.h"
 
 #define TSWARM_DHT_MAX_NODES 16
 #define TSWARM_DEFAULT_LISTEN_PORT 6881
@@ -29,6 +31,8 @@ typedef struct {
     int         lsd_enabled;                     /* --no-lsd clears (BEP 14 on the LAN) */
     uint16_t    lsd_port;                        /* --lsd-port (tests; default 6771) */
     int         pex_enabled;                     /* --no-pex clears (BEP 11) */
+    int         utp_enabled;                     /* --no-utp clears (BEP 29: uTP when TCP fails, and on the listen port) */
+    int         utp_only;                        /* --utp-only: connect to peers over uTP only */
     uint16_t    listen_port;                     /* the port put in LSD announces and handshakes (set by the caller) */
     char        state_dir_buffer[4096];
 } tswarm_dht_options;
@@ -77,8 +81,15 @@ typedef struct {
 /** Adds K_file and K_v2 of a record (ignored when the list is full). */
 void tswarm_dht_add_file_keys(tswarm_dht_announce_list *list, const tsw_file_record *record);
 
-/** Starts a full DHT node on `port` that announces every key of the list every 30 minutes. @return 0, or -1. */
-int tswarm_dht_start_announcer(tswarm_dht_options *options, const tswarm_dht_announce_list *list, uint16_t port);
+/** Starts a full DHT node on `port` that announces every key of the list every 30 minutes (for the life of the
+ *  process). @return the node (its UDP port can carry uTP), or NULL. */
+tsw_dht_runner *tswarm_dht_start_announcer(tswarm_dht_options *options, const tswarm_dht_announce_list *list, uint16_t port);
+
+/** uTP for outgoing connections on a free UDP port. @return the engine, or NULL (off, or it could not start). */
+tsw_utp *tswarm_utp_open_client(const tswarm_dht_options *options);
+
+/** uTP that accepts connections on `port`: through runner's socket when given, else on its own. @return NULL when off. */
+tsw_utp *tswarm_utp_open_listener(const tswarm_dht_options *options, tsw_dht_runner *runner, uint16_t port);
 
 /** Starts an LSD node that holds every key of the list for the life of the process. @return 0, or -1. */
 int tswarm_lsd_start_holder(tswarm_dht_options *options, const tswarm_dht_announce_list *list, uint16_t port);

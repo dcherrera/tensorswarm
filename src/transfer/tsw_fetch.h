@@ -18,6 +18,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "../utp/tsw_utp.h"
+
 #define TSW_FETCH_DEFAULT_WEB_STREAMS 4
 #define TSW_FETCH_MAX_WEB_STREAMS     16
 
@@ -37,6 +39,8 @@ typedef struct {
     uint64_t     download_rate;       /* bytes/s over all sources, 0: unlimited (spec §9) */
     uint16_t     listen_port;         /* told to peers (BEP 10 `p`) so they can pass us on by PEX; 0: none */
     int          no_pex;              /* ignore peers' PEX messages (BEP 11); default: open them as more sources */
+    tsw_utp     *utp;                 /* uTP engine for peers TCP cannot reach (NULL: TCP only) */
+    int          utp_only;            /* connect to peers over uTP only */
     /* optional: every verified piece, in file order, as the final hash reads it (the Ingot decoder); non-zero stops */
     int        (*verified_prefix)(void *context, const uint8_t *bytes, size_t length);
     void        *verified_prefix_context;

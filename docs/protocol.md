@@ -119,6 +119,19 @@ one IP, or 8 still in the handshake; the whole BEP 3 handshake must arrive withi
 its first byte, and some message every 2 minutes. Upload rate, monthly volume, active hours and a ratio per file
 (bytes uploaded ÷ size) are local caps; outside its hours or over its monthly volume a seeder chokes everyone.
 
+### 4.6 uTP (BEP 29)
+
+The same wire protocol runs over TCP or uTP. A seeder accepts both on its listen port: uTP shares the UDP socket of
+its DHT node there (a datagram whose first byte is `d` is a DHT message, anything else goes to uTP), or binds the port
+itself when the DHT is off. A downloader connects over TCP first and over uTP when TCP fails (`--utp-only` skips TCP,
+`--no-utp` turns uTP off). Packets: BEP 29 version 1, selective acks, at most 1,200 bytes of data per packet (fits the
+IPv6 minimum MTU; no path-MTU discovery). Congestion control is LEDBAT: 100 ms delay target, at most 3,000 bytes of
+window growth per round trip, slow start until the first loss or delay; the window halves on loss (at most once per
+round trip) and drops to one packet on a timeout (max(rtt + 4 rtt_var, 500 ms), doubling, reset when acks progress).
+Limits: 255 packets / 306,000 bytes queued to send and 306,000 bytes held on receive per connection (the advertised
+window; packets past it are dropped), 128 connections, 32 half-open; an incoming connection is accepted only after its
+first data packet acks our random sequence number (so a spoofed SYN costs one small table entry for 10 s).
+
 ## 5. Verification
 
 1. The piece layer (from `hashes`) must hash to the root (zero-padded to a power of two) before any piece is used.

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # test_model_local.sh — whole models on one machine: `seed <dir> --manifest`, `get tswarm:m/` from a peer (manifest
 # by tsw_get, then every file), from web seeds, a corrupted manifest, symlinks and hostile paths in the output,
-# file links and magnet links.
+# file links and magnet links; a model over uTP only.
 # Usage: test/host/test_model_local.sh <tswarm> <tsw_test_flip_proxy> <work-dir>
 set -u
 TSWARM=$1
@@ -57,6 +57,11 @@ check "peer: manifest fetched with tsw_get" has "$WORK/peer.log" "manifest from 
 check "peer: licence shown before download" has "$WORK/peer.log" "licence Apache-2.0 (file LICENSE)"
 check "peer: every file byte-equal" same_tree "$WORK/peer"
 check "peer: model bytes came from the peer" has "$WORK/peer.log" "verified model.safetensors: [1-9][0-9]* bytes from peers"
+
+get_model utp "tswarm:m/$ID?p=127.0.0.1:$SEED_PORT" --utp-only
+check "utp: exit 0 (manifest and files over uTP only)" [ $? -eq 0 ]
+check "utp: manifest fetched over uTP" has "$WORK/utp.log" "manifest from 127.0.0.1:$SEED_PORT"
+check "utp: every file byte-equal" same_tree "$WORK/utp"
 
 get_model peer "tswarm:m/$ID" --peer "127.0.0.1:$SEED_PORT"
 check "again: files already in place are verified, not fetched" has "$WORK/peer.log" "verified model.safetensors (already in place)"

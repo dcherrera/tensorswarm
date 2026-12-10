@@ -4,6 +4,8 @@
  * @file tsw_dht_runner.h
  * @brief Runs a tsw_dht node over UDP (IPv4 and, when available, IPv6) on its own thread: loads and saves `dht.dat`,
  *        bootstraps in the spec §5 order (saved nodes, user nodes, public routers), and offers blocking lookups.
+ *        Other protocols can share its UDP port: datagrams that are not DHT messages (first byte not `d`) go to a
+ *        foreign receiver (uTP), which sends through tsw_dht_runner_send_datagram.
  *
  * @status None
  * @issues The IPv6 socket binds the unspecified address (BEP 32 prefers one global address).
@@ -14,6 +16,7 @@
 #define TSW_DHT_RUNNER_H
 
 #include <stdint.h>
+#include <sys/socket.h>
 
 #include "tsw_dht.h"
 
@@ -57,6 +60,17 @@ int tsw_dht_runner_lookup(tsw_dht_runner *runner, const uint8_t key[TSW_DHT_ID_S
                           tsw_dht_found_peer *out, int max, int timeout_ms, tsw_dht_lookup_summary *summary);
 
 void tsw_dht_runner_stats(tsw_dht_runner *runner, tsw_dht_stats *stats);
+
+/** Receives datagrams that are not DHT messages. @return 1 when handled. */
+typedef int (*tsw_dht_foreign_receiver)(void *context, const uint8_t *datagram, size_t length, const struct sockaddr *from,
+                                        socklen_t from_length);
+
+/** Sets (or clears, receiver NULL) the receiver of non-DHT datagrams on the runner's port. */
+void tsw_dht_runner_set_foreign_receiver(tsw_dht_runner *runner, tsw_dht_foreign_receiver receiver, void *context);
+
+/** Sends a datagram from the runner's socket of the destination's family (runner is a tsw_dht_runner). @return 0, or -1. */
+int tsw_dht_runner_send_datagram(void *runner, const struct sockaddr *to, socklen_t to_length, const uint8_t *datagram,
+                                 size_t length);
 
 /** Stops the thread, saves `dht.dat`, closes sockets, frees. */
 void tsw_dht_runner_stop(tsw_dht_runner *runner);

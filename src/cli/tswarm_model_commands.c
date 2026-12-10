@@ -198,6 +198,7 @@ typedef struct {
     tswarm_dht_options  dht;
     tswarm_seed_options seed;
     tswarm_dht_session *session;
+    tsw_utp            *utp;                /* outgoing uTP while downloading; NULL: TCP only */
 } model_get;
 
 static int add_endpoint(model_get *get, const char *endpoint) {
@@ -271,7 +272,7 @@ static int obtain_manifest(model_get *get, tsw_manifest *manifest, uint8_t id[32
     tsw_byte_buffer_init(&bytes);
     int result = -1;
     for (int i = 0; i < get->endpoint_count && result != 0; i++) {
-        int fetched = tsw_manifest_fetch(get->endpoints[i], id, &bytes);
+        int fetched = tsw_manifest_fetch(get->endpoints[i], id, get->utp, get->dht.utp_only, &bytes);
         if (fetched == -2) printf("manifest from %s: wrong bytes (not this id), dropped\n", get->endpoints[i]);
         char error[256];
         if (fetched == 0 && tsw_manifest_parse(bytes.bytes, bytes.length, manifest, error, sizeof error) != 0)
@@ -355,6 +356,7 @@ static int fetch_record(model_get *get, const tsw_file_record *record, int has_r
                                   .web_count = webs->count, .web_protocols = get->web_protocols,
                                   .web_streams = get->web_streams, .download_rate = get->seed.caps.download_rate,
                                   .listen_port = get->dht.listen_port, .no_pex = !get->dht.pex_enabled,
+                                  .utp = get->utp, .utp_only = get->dht.utp_only,
                                   .verified_prefix = decoder ? tsw_ingot_decoder_feed : NULL, .verified_prefix_context = decoder };
     memcpy(request.sha256, record->sha256, 32);
     memcpy(request.root, record->pieces_root, 32);
@@ -473,6 +475,7 @@ int tswarm_get_model_command(int argc, char **argv) {
     }
     get->dht.listen_port = get->seed.no_seed ? 0 : (uint16_t)get->seed.port;
     if (tswarm_discovery_enabled(&get->dht)) get->session = tswarm_dht_session_open(&get->dht);
+    get->utp = tswarm_utp_open_client(&get->dht);
     tsw_manifest manifest;
     uint8_t id[32];
     size_t length = 0;
@@ -483,10 +486,13 @@ int tswarm_get_model_command(int argc, char **argv) {
         result = fetch_all_files(get, &manifest);
         tswarm_dht_session_close(get->session);
         get->session = NULL;
+        tsw_utp_stop(get->utp);
+        get->utp = NULL;
         if (result == 0 && !get->seed.no_seed) result = seed_downloaded_model(&manifest, get->output_dir, &get->seed, &get->dht);
         tsw_manifest_free(&manifest);
     }
     tswarm_dht_session_close(get->session);
+    tsw_utp_stop(get->utp);
     free(get);
     return result == 0 ? 0 : 1;
 }

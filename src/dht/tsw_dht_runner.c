@@ -33,6 +33,8 @@ struct tsw_dht_runner {
     pthread_t             thread;
     pthread_mutex_t       lock;
     int                   stopping;
+    tsw_dht_foreign_receiver foreign_receiver;   /* under lock */
+    void                    *foreign_context;
 };
 
 static int64_t monotonic_ms(void) {
@@ -93,6 +95,14 @@ static void receive_ready(tsw_dht_runner *runner, int fd) {
     socklen_t from_length = sizeof from;
     ssize_t got = recvfrom(fd, packet, sizeof packet, 0, (struct sockaddr *)&from, &from_length);
     if (got <= 0 || got > TSW_DHT_MAX_PACKET) return;   /* oversized datagrams are dropped */
+    if (packet[0] != 'd') {   /* not bencode: another protocol on this port (uTP); called under the lock so a
+                                 receiver cleared by tsw_dht_runner_set_foreign_receiver is never called after */
+        pthread_mutex_lock(&runner->lock);
+        if (runner->foreign_receiver)
+            runner->foreign_receiver(runner->foreign_context, packet, (size_t)got, (struct sockaddr *)&from, from_length);
+        pthread_mutex_unlock(&runner->lock);
+        return;
+    }
     tsw_dht_address sender;
     if (tsw_dht_address_from_sockaddr((struct sockaddr *)&from, &sender) != 0) return;
     pthread_mutex_lock(&runner->lock);
@@ -222,6 +232,21 @@ void tsw_dht_runner_stats(tsw_dht_runner *runner, tsw_dht_stats *stats) {
     pthread_mutex_lock(&runner->lock);
     tsw_dht_get_stats(runner->dht, stats);
     pthread_mutex_unlock(&runner->lock);
+}
+
+void tsw_dht_runner_set_foreign_receiver(tsw_dht_runner *runner, tsw_dht_foreign_receiver receiver, void *context) {
+    pthread_mutex_lock(&runner->lock);
+    runner->foreign_receiver = receiver;
+    runner->foreign_context = context;
+    pthread_mutex_unlock(&runner->lock);
+}
+
+int tsw_dht_runner_send_datagram(void *context, const struct sockaddr *to, socklen_t to_length, const uint8_t *datagram,
+                                 size_t length) {
+    tsw_dht_runner *runner = context;
+    int fd = runner->sockets[to->sa_family == AF_INET ? 0 : 1];
+    if (fd < 0) return -1;
+    return sendto(fd, datagram, length, 0, to, to_length) == (ssize_t)length ? 0 : -1;
 }
 
 static void save_state(tsw_dht_runner *runner) {
