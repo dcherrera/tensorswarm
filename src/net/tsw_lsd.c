@@ -9,6 +9,8 @@
  * @todo None
  */
 
+#define _DEFAULT_SOURCE   /* glibc: struct ipv6_mreq and NI_MAXHOST are outside strict POSIX */
+
 #include "tsw_lsd.h"
 #include "tsw_clock.h"
 #include "tsw_lsd_message.h"
