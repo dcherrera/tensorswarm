@@ -120,7 +120,9 @@ int tsw_peer_source_open(tsw_peer_source *source, const char *endpoint, const ui
         fprintf(stderr, "tswarm: bad peer address %s\n", endpoint);
         return -1;
     }
-    source->fd = tsw_tcp_connect(host, port, PEER_CONNECT_TIMEOUT_MS);
+    int utp_only = options && options->utp && options->utp_only;
+    source->fd = utp_only ? -1 : tsw_tcp_connect(host, port, PEER_CONNECT_TIMEOUT_MS);
+    if (source->fd < 0 && options && options->utp) source->fd = tsw_utp_connect(options->utp, host, port, PEER_CONNECT_TIMEOUT_MS);
     if (source->fd < 0 || exchange_handshakes(source, key, options ? options->listen_port : 0) != 0) {
         fprintf(stderr, "tswarm: peer %s: no connection or handshake refused\n", endpoint);
         return -1;

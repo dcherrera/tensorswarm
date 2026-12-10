@@ -72,20 +72,24 @@ int tswarm_seed_parse_option(int argc, char **argv, int *index, tswarm_seed_opti
     return result == 0 ? 1 : -1;
 }
 
-static void announce_set(tswarm_dht_options *dht, const tsw_seed_set *set, uint16_t port) {
+/* @return the announcing DHT node (its port carries uTP too), or NULL. */
+static tsw_dht_runner *announce_set(tswarm_dht_options *dht, const tsw_seed_set *set, uint16_t port) {
     tswarm_dht_announce_list *list = calloc(1, sizeof *list);
-    if (!list) return;
+    if (!list) return NULL;
     for (size_t i = 0; i < set->manifest_count && list->count < TSWARM_DHT_MAX_ANNOUNCE; i++) {
         memcpy(list->keys[list->count], set->manifests[i].lookup_key, 20);
         snprintf(list->labels[list->count++], sizeof list->labels[0], "K_man");
     }
     for (size_t i = 0; i < set->file_count; i++) tswarm_dht_add_file_keys(list, &set->files[i].record);
-    if (dht->enabled && tswarm_dht_start_announcer(dht, list, port) != 0)
-        fprintf(stderr, "tswarm: DHT unavailable; seeding to peers that know this address only\n");
+    tsw_dht_runner *runner = dht->enabled ? tswarm_dht_start_announcer(dht, list, port) : NULL;
+    if (dht->enabled && !runner) fprintf(stderr, "tswarm: DHT unavailable; seeding to peers that know this address only\n");
     if (dht->lsd_enabled && tswarm_lsd_start_holder(dht, list, port) != 0)
         fprintf(stderr, "tswarm: not announcing on the LAN (LSD unavailable)\n");
     free(list);
+    return runner;
 }
+
+static int utp_accept(void *context, struct sockaddr_storage *from) { return tsw_utp_accept(context, from); }
 
 int tswarm_seed_serve(tswarm_seed_options *options, tswarm_dht_options *dht, const tsw_seed_set *set, int stop_when_ratio_met) {
     int listen_fd = tsw_tcp_listen((uint16_t)options->port);
@@ -106,8 +110,12 @@ int tswarm_seed_serve(tswarm_seed_options *options, tswarm_dht_options *dht, con
     if (options->caps.ratio > 0) printf(" until ratio %.2f", options->caps.ratio);
     printf("\n");
     fflush(stdout);
-    if (tswarm_discovery_enabled(dht)) announce_set(dht, set, (uint16_t)options->port);
-    int result = tsw_seeder_run(seeder, listen_fd, stop_when_ratio_met);
+    tsw_dht_runner *runner = tswarm_discovery_enabled(dht) ? announce_set(dht, set, (uint16_t)options->port) : NULL;
+    tsw_seed_listener listeners[2] = { tsw_seed_tcp_listener(&listen_fd) };
+    tsw_utp *utp = tswarm_utp_open_listener(dht, runner, (uint16_t)options->port);
+    if (utp) listeners[1] = (tsw_seed_listener){ tsw_utp_accept_poll_fd(utp), utp_accept, utp };
+    else if (dht->utp_enabled) fprintf(stderr, "tswarm: uTP unavailable; seeding over TCP only\n");
+    int result = tsw_seeder_run(seeder, listeners, utp ? 2 : 1, stop_when_ratio_met);
     tsw_seeder_stats stats;
     tsw_seeder_get_stats(seeder, &stats);
     printf("seeding %s: %llu bytes uploaded, %d of %zu files at their ratio, %d connections refused by caps\n",
@@ -115,6 +123,8 @@ int tswarm_seed_serve(tswarm_seed_options *options, tswarm_dht_options *dht, con
            stats.refused);
     if (result != 0) fprintf(stderr, "tswarm: accept failed; seeding stopped\n");
     tsw_seeder_free(seeder);
+    if (runner) tsw_dht_runner_set_foreign_receiver(runner, NULL, NULL);
+    tsw_utp_stop(utp);
     close(listen_fd);
     return result == 0 ? 0 : 1;
 }

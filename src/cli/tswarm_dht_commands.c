@@ -36,6 +36,7 @@ void tswarm_dht_options_init(tswarm_dht_options *options) {
     options->use_public_routers = 1;
     options->lsd_enabled = 1;
     options->pex_enabled = 1;
+    options->utp_enabled = 1;
 }
 
 int tswarm_discovery_enabled(const tswarm_dht_options *options) {
@@ -48,6 +49,8 @@ int tswarm_dht_parse_option(int argc, char **argv, int *index, tswarm_dht_option
     else if (strcmp(option, "--no-public-bootstrap") == 0) options->use_public_routers = 0;
     else if (strcmp(option, "--no-lsd") == 0) options->lsd_enabled = 0;
     else if (strcmp(option, "--no-pex") == 0) options->pex_enabled = 0;
+    else if (strcmp(option, "--no-utp") == 0) options->utp_enabled = 0;
+    else if (strcmp(option, "--utp-only") == 0) options->utp_only = 1;
     else if (strcmp(option, "--lsd-port") == 0) {
         long port = *index + 1 < argc ? strtol(argv[++*index], NULL, 10) : 0;
         if (port <= 0 || port > 65535) return -1;
@@ -214,9 +217,9 @@ static void *announcer_thread(void *argument) {
     }
 }
 
-int tswarm_dht_start_announcer(tswarm_dht_options *options, const tswarm_dht_announce_list *list, uint16_t port) {
+tsw_dht_runner *tswarm_dht_start_announcer(tswarm_dht_options *options, const tswarm_dht_announce_list *list, uint16_t port) {
     announcer *state = malloc(sizeof *state);
-    if (!state) return -1;
+    if (!state) return NULL;
     state->runner = open_runner(options, port, 0);
     state->list = *list;
     state->port = port;
@@ -224,10 +227,32 @@ int tswarm_dht_start_announcer(tswarm_dht_options *options, const tswarm_dht_ann
     if (!state->runner || pthread_create(&thread, NULL, announcer_thread, state) != 0) {
         if (state->runner) tsw_dht_runner_stop(state->runner);
         free(state);
-        return -1;
+        return NULL;
     }
     pthread_detach(thread);   /* runs for the life of `tswarm seed` */
-    return 0;
+    return state->runner;
+}
+
+tsw_utp *tswarm_utp_open_client(const tswarm_dht_options *options) {
+    if (!options->utp_enabled) return NULL;
+    tsw_utp_config config = { .port = 0 };
+    return tsw_utp_start(&config);
+}
+
+static int utp_from_runner(void *context, const uint8_t *datagram, size_t length, const struct sockaddr *from, socklen_t from_length) {
+    return tsw_utp_receive(context, datagram, length, from, from_length);
+}
+
+tsw_utp *tswarm_utp_open_listener(const tswarm_dht_options *options, tsw_dht_runner *runner, uint16_t port) {
+    if (!options->utp_enabled) return NULL;
+    tsw_utp_config config = { .port = port, .accept_incoming = 1 };
+    if (runner) {
+        config.send = tsw_dht_runner_send_datagram;
+        config.send_context = runner;
+    }
+    tsw_utp *utp = tsw_utp_start(&config);
+    if (utp && runner) tsw_dht_runner_set_foreign_receiver(runner, utp_from_runner, utp);
+    return utp;
 }
 
 int tswarm_lsd_start_holder(tswarm_dht_options *options, const tswarm_dht_announce_list *list, uint16_t port) {

@@ -20,11 +20,14 @@
 #include "../net/tsw_tcp_socket.h"
 #include "tsw_peer_pool.h"
 #include "tsw_rate_limiter.h"
+#include "../utp/tsw_utp.h"
 
-/** How we present ourselves to a peer. Zeroed: no listen port, PEX heard but not kept. */
+/** How we present ourselves to a peer and how we connect. Zeroed: TCP only, no listen port, PEX heard but not kept. */
 typedef struct {
     uint16_t       listen_port;   /* told to the peer as `p` (0: we do not accept connections) */
     tsw_peer_pool *pex_pool;      /* peers the peer tells us about (ut_pex) go here; NULL: ignored */
+    tsw_utp       *utp;           /* uTP engine: tried when TCP fails (NULL: TCP only) */
+    int            utp_only;      /* skip TCP (tests, and peers reachable only over uTP) */
 } tsw_peer_source_options;
 #include "../wire/tsw_extended_handshake.h"
 
@@ -44,7 +47,7 @@ typedef struct {
 } tsw_peer_source;
 
 /**
- * Connects, handshakes with `key` (lookup key or truncated v2 infohash), sends our extended handshake when the peer
+ * Connects (TCP, then uTP when options give an engine), handshakes with `key` (lookup key or truncated v2 infohash), sends our extended handshake when the peer
  * supports BEP 10 (options may be NULL), says interested, and reads the opening
  * messages (record, bitfield, unchoke) for up to a few seconds. A peer that keeps us choked is still opened
  * (source->unchoked = 0): its upload slots may free up later.
