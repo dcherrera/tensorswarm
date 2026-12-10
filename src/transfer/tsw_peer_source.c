@@ -1,0 +1,167 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 David (Corey) Herrera */
+/**
+ * @file tsw_peer_source.c
+ * @brief Implementation of downloading the piece layer and pieces from one peer.
+ *
+ * @status None
+ * @issues None
+ * @todo None
+ */
+
+#include "tsw_peer_source.h"
+#include "../wire/tsw_peer_id.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#define PEER_CONNECT_TIMEOUT_MS   10000
+#define PEER_MESSAGE_TIMEOUT_MS   60000
+#define PEER_OPEN_MAX_MESSAGES    64
+#define PEER_PIECE_LEVEL          8u
+#define PEER_DEFAULT_QUEUE        64u
+
+/* Applies have / bitfield / choke / unchoke; returns 0, or -1 on a bad bitfield. */
+static int apply_state_message(tsw_peer_source *source, const tsw_wire_message *message) {
+    if (message->type == TSW_WIRE_CHOKE) source->unchoked = 0;
+    else if (message->type == TSW_WIRE_UNCHOKE) source->unchoked = 1;
+    else if (message->type == TSW_WIRE_HAVE && message->piece_index < source->piece_count)
+        source->bitfield[message->piece_index / 8] |= (uint8_t)(0x80 >> (message->piece_index % 8));
+    else if (message->type == TSW_WIRE_BITFIELD) {
+        if (message->payload_length != source->bitfield_bytes) return -1;
+        memcpy(source->bitfield, message->payload, source->bitfield_bytes);
+    } else if (message->type == TSW_WIRE_EXTENDED && message->extended_id == 0) {
+        tsw_extended_handshake_decode(message->payload, message->payload_length, &source->remote);
+    }
+    return 0;
+}
+
+static int exchange_handshakes(tsw_peer_source *source, const uint8_t key[20]) {
+    uint8_t peer_id[20], ours[TSW_WIRE_HANDSHAKE_SIZE], theirs[TSW_WIRE_HANDSHAKE_SIZE];
+    tsw_wire_handshake handshake;
+    if (tsw_peer_id_generate(peer_id) != 0) return -1;
+    tsw_wire_handshake_encode(key, peer_id, ours);
+    if (tsw_tcp_send_all(source->fd, ours, sizeof ours, PEER_CONNECT_TIMEOUT_MS) != 0) return -1;
+    if (tsw_tcp_receive_exact(source->fd, theirs, sizeof theirs, PEER_CONNECT_TIMEOUT_MS) != 0) return -1;
+    if (tsw_wire_handshake_decode(theirs, &handshake) != 0 || memcmp(handshake.infohash, key, 20) != 0) return -1;
+    return 0;
+}
+
+int tsw_peer_source_open(tsw_peer_source *source, const char *endpoint, const uint8_t key[20], uint64_t piece_count) {
+    memset(source, 0, sizeof *source);
+    snprintf(source->endpoint, sizeof source->endpoint, "%s", endpoint);
+    source->piece_count = piece_count;
+    source->bitfield_bytes = (size_t)((piece_count + 7) / 8);
+    source->bitfield = calloc(source->bitfield_bytes, 1);
+    char host[100];
+    uint16_t port;
+    if (!source->bitfield || tsw_tcp_parse_endpoint(endpoint, host, sizeof host, &port) != 0) {
+        fprintf(stderr, "tswarm: bad peer address %s\n", endpoint);
+        return -1;
+    }
+    source->fd = tsw_tcp_connect(host, port, PEER_CONNECT_TIMEOUT_MS);
+    if (source->fd < 0 || exchange_handshakes(source, key) != 0) {
+        fprintf(stderr, "tswarm: peer %s: no connection or handshake refused\n", endpoint);
+        return -1;
+    }
+    tsw_peer_stream_init(&source->stream, source->fd);
+    tsw_byte_buffer out;
+    tsw_byte_buffer_init(&out);
+    tsw_wire_append_simple(&out, TSW_WIRE_INTERESTED);
+    int sent = tsw_tcp_send_all(source->fd, out.bytes, out.length, PEER_CONNECT_TIMEOUT_MS);
+    tsw_byte_buffer_free(&out);
+    tsw_wire_message message;
+    for (int i = 0; sent == 0 && i < PEER_OPEN_MAX_MESSAGES && !source->unchoked; i++) {
+        if (tsw_peer_stream_next(&source->stream, source->bitfield_bytes, PEER_MESSAGE_TIMEOUT_MS, &message) != 0 ||
+            apply_state_message(source, &message) != 0) break;
+    }
+    if (!source->unchoked) {
+        fprintf(stderr, "tswarm: peer %s: never unchoked us\n", endpoint);
+        return -1;
+    }
+    source->queue_depth = source->remote.request_queue_depth ? source->remote.request_queue_depth : PEER_DEFAULT_QUEUE;
+    if (source->queue_depth > 256) source->queue_depth = 256;
+    return 0;
+}
+
+void tsw_peer_source_close(tsw_peer_source *source) {
+    if (source->fd > 0) close(source->fd);
+    tsw_peer_stream_free(&source->stream);
+    free(source->bitfield);
+    source->bitfield = NULL;
+    source->fd = -1;
+}
+
+static uint32_t hash_request_length(uint64_t remaining) {
+    uint32_t length = 2;
+    while (length < remaining && length < TSW_WIRE_MAX_HASHES) length *= 2;
+    return length;
+}
+
+static int fetch_one_hash_range(tsw_peer_source *source, const tsw_wire_hash_request *request, uint64_t take, uint8_t *out) {
+    tsw_byte_buffer outgoing;
+    tsw_byte_buffer_init(&outgoing);
+    tsw_wire_append_hash_message(&outgoing, TSW_WIRE_HASH_REQUEST, request, NULL, 0);
+    int sent = tsw_tcp_send_all(source->fd, outgoing.bytes, outgoing.length, PEER_MESSAGE_TIMEOUT_MS);
+    tsw_byte_buffer_free(&outgoing);
+    if (sent != 0) return -1;
+    tsw_wire_message message;
+    while (tsw_peer_stream_next(&source->stream, source->bitfield_bytes, PEER_MESSAGE_TIMEOUT_MS, &message) == 0) {
+        if (apply_state_message(source, &message) != 0) return -1;
+        if (message.type == TSW_WIRE_HASH_REJECT && message.hash_request.index == request->index) return -1;
+        if (message.type != TSW_WIRE_HASHES || message.hash_request.index != request->index) continue;
+        if (memcmp(message.hash_request.pieces_root, request->pieces_root, 32) != 0 ||
+            message.payload_length < (size_t)take * 32) return -1;
+        memcpy(out, message.payload, (size_t)take * 32);
+        return 0;
+    }
+    return -1;
+}
+
+int tsw_peer_source_fetch_piece_layer(tsw_peer_source *source, const uint8_t root[32], uint64_t count, uint8_t *layer) {
+    for (uint64_t index = 0; index < count; index += TSW_WIRE_MAX_HASHES) {
+        tsw_wire_hash_request request = { { 0 }, PEER_PIECE_LEVEL, (uint32_t)index, hash_request_length(count - index), 0 };
+        memcpy(request.pieces_root, root, 32);
+        uint64_t take = count - index < TSW_WIRE_MAX_HASHES ? count - index : TSW_WIRE_MAX_HASHES;
+        if (fetch_one_hash_range(source, &request, take, layer + index * 32) != 0) return -1;
+    }
+    return 0;
+}
+
+static int send_block_requests(tsw_peer_source *source, uint32_t piece_index, size_t first, size_t last, size_t piece_bytes) {
+    tsw_byte_buffer out;
+    tsw_byte_buffer_init(&out);
+    for (size_t block = first; block < last; block++) {
+        size_t begin = block * TSW_WIRE_BLOCK_SIZE;
+        size_t length = piece_bytes - begin < TSW_WIRE_BLOCK_SIZE ? piece_bytes - begin : TSW_WIRE_BLOCK_SIZE;
+        tsw_wire_append_request(&out, TSW_WIRE_REQUEST, piece_index, (uint32_t)begin, (uint32_t)length);
+    }
+    int result = out.out_of_memory ? -1 : tsw_tcp_send_all(source->fd, out.bytes, out.length, PEER_MESSAGE_TIMEOUT_MS);
+    tsw_byte_buffer_free(&out);
+    return result;
+}
+
+int tsw_peer_source_fetch_piece(tsw_peer_source *source, uint32_t piece_index, uint8_t *buffer, size_t piece_bytes) {
+    if (piece_index >= source->piece_count || !(source->bitfield[piece_index / 8] & (0x80 >> (piece_index % 8)))) return -2;
+    size_t block_count = (piece_bytes + TSW_WIRE_BLOCK_SIZE - 1) / TSW_WIRE_BLOCK_SIZE;
+    size_t requested = block_count < source->queue_depth ? block_count : source->queue_depth;
+    if (send_block_requests(source, piece_index, 0, requested, piece_bytes) != 0) return -1;
+    size_t received = 0;
+    tsw_wire_message message;
+    while (received < block_count) {
+        if (tsw_peer_stream_next(&source->stream, source->bitfield_bytes, PEER_MESSAGE_TIMEOUT_MS, &message) != 0) return -1;
+        if (apply_state_message(source, &message) != 0 || !source->unchoked) return -1;
+        if (message.type != TSW_WIRE_PIECE || message.piece_index != piece_index) continue;
+        size_t begin = message.begin;
+        if (begin % TSW_WIRE_BLOCK_SIZE || begin + message.payload_length > piece_bytes) return -1;
+        memcpy(buffer + begin, message.payload, message.payload_length);
+        received++;
+        if (requested < block_count) {
+            if (send_block_requests(source, piece_index, requested, requested + 1, piece_bytes) != 0) return -1;
+            requested++;
+        }
+    }
+    return 0;
+}

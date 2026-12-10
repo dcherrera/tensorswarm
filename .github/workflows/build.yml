@@ -1,0 +1,24 @@
+name: build
+
+# Build with zero warnings, host tests, and fuzz targets under ASan + UBSan on every pull request.
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: sudo apt-get update && sudo apt-get install -y xxd
+      - name: Build (warnings are errors)
+        run: make CFLAGS="-O2 -g -Werror"
+      - name: Host tests
+        run: make test
+      - name: Fuzz (ASan + UBSan)
+        run: make fuzz FUZZ_ITERATIONS=100000

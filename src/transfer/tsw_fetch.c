@@ -1,0 +1,370 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 David (Corey) Herrera */
+/**
+ * @file tsw_fetch.c
+ * @brief Implementation of a verified single-file fetch from peers and web seeds (spec §6, Phase 1).
+ *
+ * @status None
+ * @issues None
+ * @todo None
+ */
+
+#include "tsw_fetch.h"
+#include "tsw_fetch_resume.h"
+#include "tsw_peer_source.h"
+#include "tsw_webseed_source.h"
+#include "../hash/tsw_merkle.h"
+#include "../hash/tsw_sha256.h"
+#include "../record/tsw_file_record.h"
+
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#define FETCH_WINDOW_PIECES 64u
+#define FETCH_MAX_SOURCES   32
+#define PIECE_TODO          0
+#define PIECE_IN_FLIGHT     1
+#define PIECE_DONE          2
+
+typedef struct {
+    const tsw_fetch_request *request;
+    tsw_fetch_report        *report;
+    int                      part_fd;
+    uint64_t                 piece_count;
+    int                      verify_pieces;     /* piece layer (or, for one piece, the root) is trusted */
+    uint8_t                  root[32];
+    uint8_t                 *piece_layer;       /* NULL for a file of one piece */
+    uint8_t                 *piece_state;
+    uint8_t                 *resume_done;
+    uint64_t                 hash_cursor;
+    int                      live_workers;
+    int                      disk_error;
+    char                     part_path[4096];
+    char                     state_path[4096];
+    pthread_mutex_t          lock;
+    pthread_cond_t           changed;
+} fetch_job;
+
+typedef struct {
+    fetch_job       *job;
+    tsw_peer_source *peer;     /* NULL for a web seed */
+    const char      *url;
+    const char      *label;
+} fetch_worker;
+
+static size_t piece_bytes(const fetch_job *job, uint64_t piece) {
+    uint64_t offset = piece * TSW_CANONICAL_PIECE_LENGTH;
+    uint64_t left = job->request->size - offset;
+    return (size_t)(left < TSW_CANONICAL_PIECE_LENGTH ? left : TSW_CANONICAL_PIECE_LENGTH);
+}
+
+static int piece_is_valid(const fetch_job *job, uint64_t piece, const uint8_t *data, size_t length) {
+    uint8_t hash[32];
+    if (!job->verify_pieces) return 1;
+    if (job->piece_count == 1) return tsw_merkle_root_of_small_file(data, length, hash) == 0 && memcmp(hash, job->root, 32) == 0;
+    return tsw_merkle_piece_hash(data, length, TSW_CANONICAL_PIECE_LENGTH, hash) == 0 &&
+           memcmp(hash, job->piece_layer + piece * 32, 32) == 0;
+}
+
+static int source_has_piece(const fetch_worker *worker, uint64_t piece) {
+    if (!worker->peer) return 1;
+    return (worker->peer->bitfield[piece / 8] & (0x80 >> (piece % 8))) != 0;
+}
+
+/* Under the lock: claims the lowest wanted piece in the window. Returns the piece, -1 to wait, -2 nothing left. */
+static long claim_piece(fetch_job *job, const fetch_worker *worker) {
+    uint64_t window_end = job->hash_cursor + FETCH_WINDOW_PIECES;
+    int any_left = 0;
+    for (uint64_t piece = job->hash_cursor; piece < job->piece_count; piece++) {
+        if (job->piece_state[piece] == PIECE_IN_FLIGHT) any_left = 1;   /* may come back if its source fails */
+        if (job->piece_state[piece] != PIECE_TODO || !source_has_piece(worker, piece)) continue;
+        any_left = 1;
+        if (piece >= window_end) break;
+        job->piece_state[piece] = PIECE_IN_FLIGHT;
+        return (long)piece;
+    }
+    return any_left ? -1 : -2;
+}
+
+static void worker_leave(fetch_job *job, long piece, int dropped) {
+    pthread_mutex_lock(&job->lock);
+    if (piece >= 0) job->piece_state[piece] = PIECE_TODO;
+    if (dropped) job->report->sources_dropped++;
+    job->live_workers--;
+    pthread_cond_broadcast(&job->changed);
+    pthread_mutex_unlock(&job->lock);
+}
+
+static int fetch_from_source(const fetch_worker *worker, uint64_t piece, uint8_t *buffer, size_t length) {
+    if (worker->peer) return tsw_peer_source_fetch_piece(worker->peer, (uint32_t)piece, buffer, length) == 0 ? 0 : -1;
+    const char *protocols = worker->job->request->web_protocols ? worker->job->request->web_protocols
+                                                               : TSW_WEBSEED_DEFAULT_PROTOCOLS;
+    return tsw_webseed_fetch_range(worker->url, protocols, piece * TSW_CANONICAL_PIECE_LENGTH, length, buffer);
+}
+
+static void record_piece_done(fetch_job *job, const fetch_worker *worker, uint64_t piece, size_t length) {
+    pthread_mutex_lock(&job->lock);
+    job->piece_state[piece] = PIECE_DONE;
+    job->resume_done[piece] = 1;
+    if (worker->peer) job->report->bytes_from_peers += length;
+    else job->report->bytes_from_web += length;
+    if (job->verify_pieces)
+        tsw_fetch_resume_save(job->state_path, job->request->sha256, job->request->size, job->resume_done, job->piece_count);
+    pthread_cond_broadcast(&job->changed);
+    pthread_mutex_unlock(&job->lock);
+}
+
+static void *worker_thread(void *argument) {
+    fetch_worker *worker = argument;
+    fetch_job *job = worker->job;
+    uint8_t *buffer = malloc(TSW_CANONICAL_PIECE_LENGTH);
+    for (long piece = -1; buffer;) {
+        pthread_mutex_lock(&job->lock);
+        while ((piece = claim_piece(job, worker)) == -1 && !job->disk_error) pthread_cond_wait(&job->changed, &job->lock);
+        pthread_mutex_unlock(&job->lock);
+        if (piece < 0 || job->disk_error) {
+            worker_leave(job, piece, 0);
+            free(buffer);
+            return NULL;
+        }
+        size_t length = piece_bytes(job, (uint64_t)piece);
+        int dropped = 0;
+        if (fetch_from_source(worker, (uint64_t)piece, buffer, length) != 0) {
+            fprintf(stderr, "tswarm: source %s stopped responding; dropped\n", worker->label);
+        } else if (!piece_is_valid(job, (uint64_t)piece, buffer, length)) {
+            fprintf(stderr, "tswarm: piece %ld from %s failed verification; source dropped, nothing written\n",
+                    piece, worker->label);
+            dropped = 1;
+        } else if (pwrite(job->part_fd, buffer, length, (off_t)((uint64_t)piece * TSW_CANONICAL_PIECE_LENGTH)) != (ssize_t)length) {
+            fprintf(stderr, "tswarm: cannot write %s\n", job->part_path);
+            job->disk_error = 1;
+        } else {
+            record_piece_done(job, worker, (uint64_t)piece, length);
+            continue;
+        }
+        worker_leave(job, piece, dropped);
+        free(buffer);
+        return NULL;
+    }
+    worker_leave(job, -1, 0);
+    return NULL;
+}
+
+/* Main thread: hashes the contiguous verified prefix while workers fill the window. @return 0, or -1. */
+static int hash_pieces_in_order(fetch_job *job, tsw_sha256_context *sha) {
+    uint8_t *buffer = malloc(TSW_CANONICAL_PIECE_LENGTH);
+    if (!buffer) return -1;
+    while (job->hash_cursor < job->piece_count) {
+        uint64_t piece = job->hash_cursor;
+        pthread_mutex_lock(&job->lock);
+        while (job->piece_state[piece] != PIECE_DONE && job->live_workers > 0 && !job->disk_error)
+            pthread_cond_wait(&job->changed, &job->lock);
+        int ready = job->piece_state[piece] == PIECE_DONE;
+        pthread_mutex_unlock(&job->lock);
+        if (!ready) {
+            fprintf(stderr, "tswarm: no source left for piece %llu\n", (unsigned long long)piece);
+            free(buffer);
+            return -1;
+        }
+        size_t length = piece_bytes(job, piece);
+        if (pread(job->part_fd, buffer, length, (off_t)(piece * TSW_CANONICAL_PIECE_LENGTH)) != (ssize_t)length) {
+            free(buffer);
+            return -1;
+        }
+        tsw_sha256_update(sha, buffer, length);
+        pthread_mutex_lock(&job->lock);
+        job->hash_cursor++;
+        pthread_cond_broadcast(&job->changed);
+        pthread_mutex_unlock(&job->lock);
+    }
+    free(buffer);
+    return 0;
+}
+
+/* Opens peers; drops any whose record disagrees with the request. Takes a claimed root when none was given. */
+static int open_peers(fetch_job *job, tsw_peer_source *peers, int *peer_count) {
+    const tsw_fetch_request *request = job->request;
+    uint8_t key[20];
+    tsw_file_record_lookup_key(request->sha256, key);
+    *peer_count = 0;
+    for (int i = 0; i < request->peer_count && *peer_count < FETCH_MAX_SOURCES; i++) {
+        tsw_peer_source *peer = &peers[*peer_count];
+        if (tsw_peer_source_open(peer, request->peer_endpoints[i], key, job->piece_count) != 0) {
+            tsw_peer_source_close(peer);
+            continue;
+        }
+        const tsw_file_record *remote = &peer->remote.record;
+        int agrees = peer->remote.has_record && memcmp(remote->sha256, request->sha256, 32) == 0 && remote->size == request->size;
+        if (agrees && (request->have_root || job->report->root_was_claimed)) agrees = memcmp(remote->pieces_root, job->root, 32) == 0;
+        if (!agrees) {
+            fprintf(stderr, "tswarm: peer %s describes a different file; dropped\n", peer->endpoint);
+            tsw_peer_source_close(peer);
+            continue;
+        }
+        if (!request->have_root && !job->report->root_was_claimed) {
+            memcpy(job->root, remote->pieces_root, 32);
+            job->report->root_was_claimed = 1;
+        }
+        (*peer_count)++;
+    }
+    return 0;
+}
+
+/* Gets the piece layer from a peer and checks it against the root. @return 0, or -1. */
+static int load_piece_layer(fetch_job *job, tsw_peer_source *peers, int peer_count) {
+    job->piece_layer = malloc((size_t)job->piece_count * 32);
+    if (!job->piece_layer) return -1;
+    for (int i = 0; i < peer_count; i++) {
+        if (tsw_peer_source_fetch_piece_layer(&peers[i], job->root, job->piece_count, job->piece_layer) == 0 &&
+            tsw_merkle_piece_layer_matches_root(job->piece_layer, job->piece_count, job->request->size,
+                                                TSW_CANONICAL_PIECE_LENGTH, job->root)) return 0;
+        fprintf(stderr, "tswarm: peer %s sent no valid piece layer\n", peers[i].endpoint);
+    }
+    return -1;
+}
+
+/* Claimed root: one piece from a web seed must match it before peers are trusted (spec §6.2). */
+static int spot_check_claimed_root(fetch_job *job) {
+    const tsw_fetch_request *request = job->request;
+    if (!job->report->root_was_claimed || request->web_count == 0) return 0;
+    uint64_t piece = job->piece_count > 1 ? job->piece_count / 2 : 0;
+    size_t length = piece_bytes(job, piece);
+    uint8_t *buffer = malloc(length);
+    if (!buffer) return -1;
+    const char *protocols = request->web_protocols ? request->web_protocols : TSW_WEBSEED_DEFAULT_PROTOCOLS;
+    int ok = tsw_webseed_fetch_range(request->web_urls[0], protocols, piece * TSW_CANONICAL_PIECE_LENGTH, length, buffer) == 0 &&
+             piece_is_valid(job, piece, buffer, length);
+    free(buffer);
+    if (!ok) fprintf(stderr, "tswarm: the peers' root does not match the web seed (spot check); refusing it\n");
+    return ok ? 0 : -1;
+}
+
+/* Re-verifies pieces an earlier run recorded. */
+static void resume_earlier_pieces(fetch_job *job) {
+    if (!job->verify_pieces) return;
+    if (tsw_fetch_resume_load(job->state_path, job->request->sha256, job->request->size, job->resume_done, job->piece_count) <= 0) return;
+    uint8_t *buffer = malloc(TSW_CANONICAL_PIECE_LENGTH);
+    for (uint64_t piece = 0; buffer && piece < job->piece_count; piece++) {
+        if (!job->resume_done[piece]) continue;
+        size_t length = piece_bytes(job, piece);
+        int valid = pread(job->part_fd, buffer, length, (off_t)(piece * TSW_CANONICAL_PIECE_LENGTH)) == (ssize_t)length &&
+                    piece_is_valid(job, piece, buffer, length);
+        job->resume_done[piece] = (uint8_t)valid;
+        if (valid) {
+            job->piece_state[piece] = PIECE_DONE;
+            job->report->pieces_reused++;
+        }
+    }
+    free(buffer);
+}
+
+static int start_workers(fetch_job *job, tsw_peer_source *peers, int peer_count, fetch_worker *workers, pthread_t *threads) {
+    int count = 0;
+    for (int i = 0; i < peer_count; i++)
+        workers[count++] = (fetch_worker){ job, &peers[i], NULL, peers[i].endpoint };
+    for (int i = 0; i < job->request->web_count && count < 2 * FETCH_MAX_SOURCES; i++)
+        workers[count++] = (fetch_worker){ job, NULL, job->request->web_urls[i], job->request->web_urls[i] };
+    int started = 0;
+    for (int i = 0; i < count; i++) {
+        pthread_mutex_lock(&job->lock);
+        job->live_workers++;
+        pthread_mutex_unlock(&job->lock);
+        if (pthread_create(&threads[started], NULL, worker_thread, &workers[i]) == 0) started++;
+        else worker_leave(job, -1, 0);
+    }
+    return started;
+}
+
+/* Decides how pieces are verified; opens peers, gets the piece layer. @return 0, or -1. */
+static int prepare_verification(fetch_job *job, tsw_peer_source *peers, int *peer_count) {
+    const tsw_fetch_request *request = job->request;
+    if (request->have_root) memcpy(job->root, request->root, 32);
+    open_peers(job, peers, peer_count);
+    int have_root = request->have_root || job->report->root_was_claimed;
+    if (have_root && job->piece_count == 1) job->verify_pieces = 1;
+    if (have_root && job->piece_count > 1 && *peer_count > 0) {
+        if (load_piece_layer(job, peers, *peer_count) != 0) return -1;
+        job->verify_pieces = 1;
+    }
+    if (*peer_count > 0 && !job->verify_pieces) return -1;
+    if (*peer_count == 0 && request->web_count == 0) {
+        fprintf(stderr, "tswarm: no usable source\n");
+        return -1;
+    }
+    return spot_check_claimed_root(job);
+}
+
+static int finish_file(fetch_job *job, tsw_sha256_context *sha) {
+    uint8_t digest[32];
+    tsw_sha256_final(sha, digest);
+    if (memcmp(digest, job->request->sha256, 32) != 0) {
+        fprintf(stderr, "tswarm: the downloaded file does not match the publisher's sha256; deleted\n");
+        unlink(job->part_path);
+        unlink(job->state_path);
+        return -1;
+    }
+    if (fsync(job->part_fd) != 0 || rename(job->part_path, job->request->output_path) != 0) {
+        fprintf(stderr, "tswarm: cannot move %s into place\n", job->part_path);
+        return -1;
+    }
+    unlink(job->state_path);
+    return 0;
+}
+
+static int run_job(fetch_job *job) {
+    tsw_peer_source peers[FETCH_MAX_SOURCES];
+    fetch_worker workers[3 * FETCH_MAX_SOURCES];
+    pthread_t threads[3 * FETCH_MAX_SOURCES];
+    int peer_count = 0, result = -1;
+    if (prepare_verification(job, peers, &peer_count) == 0) {
+        resume_earlier_pieces(job);
+        tsw_sha256_context sha;
+        tsw_sha256_init(&sha);
+        int started = start_workers(job, peers, peer_count, workers, threads);
+        result = hash_pieces_in_order(job, &sha);
+        pthread_mutex_lock(&job->lock);
+        if (result != 0) job->disk_error = 1;   /* tells waiting workers to stop */
+        pthread_cond_broadcast(&job->changed);
+        pthread_mutex_unlock(&job->lock);
+        for (int i = 0; i < started; i++) pthread_join(threads[i], NULL);
+        if (result == 0) result = finish_file(job, &sha);
+    }
+    for (int i = 0; i < peer_count; i++) tsw_peer_source_close(&peers[i]);
+    return result;
+}
+
+int tsw_fetch_run(const tsw_fetch_request *request, tsw_fetch_report *report) {
+    memset(report, 0, sizeof *report);
+    if (request->size == 0) return -1;
+    fetch_job job;
+    memset(&job, 0, sizeof job);
+    job.request = request;
+    job.report = report;
+    job.piece_count = (request->size + TSW_CANONICAL_PIECE_LENGTH - 1) / TSW_CANONICAL_PIECE_LENGTH;
+    snprintf(job.part_path, sizeof job.part_path, "%s.part", request->output_path);
+    snprintf(job.state_path, sizeof job.state_path, "%s.part.state", request->output_path);
+    job.piece_state = calloc((size_t)job.piece_count, 1);
+    job.resume_done = calloc((size_t)job.piece_count, 1);
+    job.part_fd = open(job.part_path, O_RDWR | O_CREAT, 0644);
+    if (!job.piece_state || !job.resume_done || job.part_fd < 0 || ftruncate(job.part_fd, (off_t)request->size) != 0) {
+        fprintf(stderr, "tswarm: cannot create %s\n", job.part_path);
+        if (job.part_fd >= 0) close(job.part_fd);
+        free(job.piece_state);
+        free(job.resume_done);
+        return -1;
+    }
+    pthread_mutex_init(&job.lock, NULL);
+    pthread_cond_init(&job.changed, NULL);
+    int result = run_job(&job);
+    pthread_cond_destroy(&job.changed);
+    pthread_mutex_destroy(&job.lock);
+    close(job.part_fd);
+    free(job.piece_state);
+    free(job.resume_done);
+    free(job.piece_layer);
+    return result;
+}
