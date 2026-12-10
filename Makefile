@@ -30,11 +30,15 @@ $(CLI): $(BUILD)/src/cli/tswarm_main.o $(LIBRARY)
 $(BUILD)/test_%: $(BUILD)/test/host/test_%.o $(LIBRARY)
 	$(CC) $(CFLAGS) $^ -o $@
 
+$(BUILD)/test_libtorrent_roots: $(BUILD)/test/host/test_libtorrent_roots.o $(LIBRARY)
+	$(CC) $(CFLAGS) $^ -o $@
+
 $(BUILD)/tsw_test_flip_proxy: $(BUILD)/test/host/tsw_test_flip_proxy.o $(LIBRARY)
 	$(CC) $(CFLAGS) $^ -o $@
 
-test: $(TESTS) $(CLI) $(BUILD)/tsw_test_flip_proxy
+test: $(TESTS) $(CLI) $(BUILD)/tsw_test_flip_proxy $(BUILD)/test_libtorrent_roots
 	@set -e; for t in $(TESTS); do $$t; done
+	@$(BUILD)/test_libtorrent_roots test/reference/libtorrent
 	@sh test/host/test_merkle_reference.sh $(CLI) $(BUILD)/test_fixtures
 	@sh test/host/test_fetch_local.sh $(CLI) $(BUILD)/tsw_test_flip_proxy $(BUILD)/test_fetch
 
