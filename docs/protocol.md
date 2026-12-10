@@ -144,6 +144,20 @@ response bit, opcode, nonce, protocol, internal port); UPnP description and cont
 IPv4 address that answered the search; HTTP responses are capped at 64 KiB (8 KiB of headers), chunked coding is
 checked, element values must be printable ASCII without `<`, `&` or `"`.
 
+### 4.8 Holepunch (BEP 55)
+
+All peers advertise `m.ut_holepunch` (we ask for id 3). Message: msg_type (0 rendezvous, 1 connect, 2 error),
+addr_type (0 IPv4, 1 IPv6), address, port (big-endian), error code (4 bytes, big-endian: 1 no such peer, 2 not
+connected, 3 no support, 4 no self). Relay: every seeder. It knows each file peer's endpoint (its UDP source on a uTP
+connection, else its `p`) and `p`; a rendezvous naming a peer by either gets a connect with that peer's endpoint, and
+the peer gets a connect with the requester's; one rendezvous per peer per 2 s, 4 queued connects per peer; PEX marks
+holepunch-capable peers (flag 0x08). Downloader: a PEX peer it cannot reach (TCP, then uTP) is asked for through the
+peer that sent the PEX, over uTP (so the relay sees our UDP endpoint); it then connects over uTP to the endpoint in
+the connect. Seeder behind a NAT: it keeps up to 2 uTP links to relays (`--relay`, and holders its DHT announces
+find unless a port mapping succeeded; `--no-relay-links`), says `p` and not interested, sends keep-alives, and on a
+connect starts a uTP connection to the endpoint (at most 10 per minute per link), which opens its NAT so the
+downloader's SYN gets through. `--test-unreachable` (tests) emulates a port-restricted NAT on one machine.
+
 ## 5. Verification
 
 1. The piece layer (from `hashes`) must hash to the root (zero-padded to a power of two) before any piece is used.

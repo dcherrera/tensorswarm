@@ -16,6 +16,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <arpa/inet.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -30,6 +31,7 @@
 #define BRIDGE_BUFFER_BYTES   (256 * 1024)
 #define READ_CHUNK            (16 * 1024)
 #define MAX_DATAGRAMS_PER_RUN 256
+#define CONTACTED_ADDRESSES   64
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0            /* macOS: SO_NOSIGPIPE on the socketpair instead */
 #endif
@@ -45,6 +47,7 @@ typedef struct {
     int                     write_shut;       /* the peer's FIN passed on */
     int                     connect_waiting;  /* a tsw_utp_connect caller still owns this entry */
     int                     abandoned;        /* that caller gave up */
+    int                     punch;            /* BEP 55 punch: reset once connected */
     struct tsw_utp         *engine;
 } engine_entry;
 
@@ -63,6 +66,8 @@ struct tsw_utp {
     int                 accept_head, accept_count;
     engine_entry      **entries;
     int                 entry_capacity;
+    struct sockaddr_storage contacted[CONTACTED_ADDRESSES];   /* drop_unsolicited: addresses we connected to */
+    int                 contacted_next;
     pthread_t           thread;
     pthread_mutex_t     lock;
     pthread_cond_t      changed;
@@ -148,6 +153,13 @@ static engine_entry *find_entry(const tsw_utp *utp, const struct sockaddr *from,
     return NULL;
 }
 
+/* drop_unsolicited: did we connect to this address and port lately (as a port-restricted NAT filters)? */
+static int was_contacted(const tsw_utp *utp, const struct sockaddr *from) {
+    for (int i = 0; i < CONTACTED_ADDRESSES; i++)
+        if (same_address(&utp->contacted[i], from)) return 1;
+    return 0;
+}
+
 static engine_entry *entry_new(tsw_utp *utp, const struct sockaddr *peer, socklen_t peer_length) {
     engine_entry *entry = calloc(1, sizeof *entry);
     if (!entry) return NULL;
@@ -231,6 +243,7 @@ static void receive_locked(tsw_utp *utp, const uint8_t *datagram, size_t length,
         }
         int slot = free_slot(utp);
         if (!utp->config.accept_incoming || slot < 0 || half_open_count(utp) >= utp->config.max_half_open) return;
+        if (utp->config.drop_unsolicited && !was_contacted(utp, from)) return;
         uint16_t initial_seq;
         if (!(entry = entry_new(utp, from, from_length)) || tsw_random_bytes(&initial_seq, sizeof initial_seq) != 0 ||
             !(entry->connection = tsw_utp_connection_accept(&packet, initial_seq, entry_emit, entry, now))) {
@@ -277,6 +290,7 @@ static void tick_entries(tsw_utp *utp, int64_t now) {
         tsw_utp_connection_tick(entry->connection, now);
         if (entry->engine_fd >= 0) deliver_to_local(entry, now);
         int finished = tsw_utp_connection_done(entry->connection);
+        if (entry->punch && tsw_utp_connection_state(entry->connection) == TSW_UTP_CONNECTED) entry->abandoned = 1;
         if (entry->abandoned) tsw_utp_connection_reset(entry->connection, now);
         if ((finished || entry->abandoned) && !entry->connect_waiting) {
             entry_free(entry);
@@ -432,20 +446,31 @@ static void wait_connected(tsw_utp *utp, engine_entry *entry, int timeout_ms) {
         if (pthread_cond_timedwait(&utp->changed, &utp->lock, &deadline) == ETIMEDOUT) break;
 }
 
-static int connect_address(tsw_utp *utp, const struct sockaddr *to, socklen_t to_length, int timeout_ms) {
-    pthread_mutex_lock(&utp->lock);
+/* Starts a connection to `to` under the lock. @return the entry, or NULL. */
+static engine_entry *start_connection(tsw_utp *utp, const struct sockaddr *to, socklen_t to_length, int with_bridge) {
     int slot = free_slot(utp);
     engine_entry *entry = slot >= 0 ? entry_new(utp, to, to_length) : NULL;
     uint16_t ids[2];
-    if (!entry || open_bridge(&entry->engine_fd, &entry->user_fd) != 0 || tsw_random_bytes(ids, sizeof ids) != 0 ||
+    if (!entry || (with_bridge && open_bridge(&entry->engine_fd, &entry->user_fd) != 0) || tsw_random_bytes(ids, sizeof ids) != 0 ||
         find_entry(utp, to, ids[0], 1) || find_entry(utp, to, (uint16_t)(ids[0] + 1), 1) ||
         !(entry->connection = tsw_utp_connection_connect(ids[0], ids[1], entry_emit, entry, now_us()))) {
         if (entry) entry_free(entry);
+        return NULL;
+    }
+    memcpy(&utp->contacted[utp->contacted_next], to, to_length);
+    utp->contacted_next = (utp->contacted_next + 1) % CONTACTED_ADDRESSES;
+    utp->entries[slot] = entry;
+    return entry;
+}
+
+static int connect_address(tsw_utp *utp, const struct sockaddr *to, socklen_t to_length, int timeout_ms) {
+    pthread_mutex_lock(&utp->lock);
+    engine_entry *entry = start_connection(utp, to, to_length, 1);
+    if (!entry) {
         pthread_mutex_unlock(&utp->lock);
         return -1;
     }
     entry->connect_waiting = 1;
-    utp->entries[slot] = entry;
     wait_connected(utp, entry, timeout_ms);
     int fd = -1;
     if (tsw_utp_connection_state(entry->connection) == TSW_UTP_CONNECTED) {
@@ -473,6 +498,29 @@ int tsw_utp_connect(tsw_utp *utp, const char *host, uint16_t port, int timeout_m
             fd = connect_address(utp, address->ai_addr, address->ai_addrlen, timeout_ms);
     freeaddrinfo(addresses);
     return fd;
+}
+
+int tsw_utp_punch(tsw_utp *utp, const char *host, uint16_t port) {
+    struct sockaddr_storage to;
+    memset(&to, 0, sizeof to);
+    socklen_t length;
+    if (inet_pton(AF_INET, host, &((struct sockaddr_in *)&to)->sin_addr) == 1) {
+        to.ss_family = AF_INET;
+        ((struct sockaddr_in *)&to)->sin_port = htons(port);
+        length = sizeof(struct sockaddr_in);
+    } else if (inet_pton(AF_INET6, host, &((struct sockaddr_in6 *)&to)->sin6_addr) == 1) {
+        to.ss_family = AF_INET6;
+        ((struct sockaddr_in6 *)&to)->sin6_port = htons(port);
+        length = sizeof(struct sockaddr_in6);
+    } else {
+        return -1;
+    }
+    if (!utp->config.send && utp->sockets[to.ss_family == AF_INET ? 0 : 1] < 0) return -1;
+    pthread_mutex_lock(&utp->lock);
+    engine_entry *entry = start_connection(utp, (struct sockaddr *)&to, length, 0);
+    if (entry) entry->punch = 1;
+    pthread_mutex_unlock(&utp->lock);
+    return entry ? 0 : -1;
 }
 
 int tsw_utp_accept_poll_fd(const tsw_utp *utp) { return utp->accept_pipe[0]; }

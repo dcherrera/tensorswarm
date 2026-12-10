@@ -41,6 +41,7 @@ static int print_usage(void) {
             "       tswarm manifest build | from-hf | show ...\n"
             "Discovery options: --no-dht  --dht-node HOST:PORT...  --no-public-bootstrap  --state-dir DIR  --no-lsd  --no-pex\n"
             "Transport options: --no-utp  --utp-only  --map-port (PCP / NAT-PMP / UPnP)  --nat-gateway IP[:PORT]\n"
+            "  --relay HOST:PORT (BEP 55 introducer)  --no-relay-links\n"
             "(state, incl. dht.dat, in ~/.tensorswarm by default)\n" TSWARM_SEED_OPTIONS_USAGE);
     return 2;
 }

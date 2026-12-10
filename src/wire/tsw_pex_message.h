@@ -23,6 +23,8 @@
 #define TSW_PEX_MAX_PEERS      (2 * TSW_PEX_MAX_PER_LIST)   /* per direction: IPv4 + IPv6 */
 #define TSW_PEX_MAX_BODY       8192
 #define TSW_PEX_FLAG_SEED      0x02
+#define TSW_PEX_FLAG_UTP       0x04
+#define TSW_PEX_FLAG_HOLEPUNCH 0x08
 #define TSW_PEX_FLAG_REACHABLE 0x10
 
 typedef struct {

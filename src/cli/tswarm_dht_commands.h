@@ -36,6 +36,12 @@ typedef struct {
     int         map_port;                        /* --map-port: PCP / NAT-PMP / UPnP mapping of the listen port */
     const char *nat_gateway;                     /* --nat-gateway IP[:PORT] (default: the default gateway) */
     const char *upnp_target;                     /* --upnp-ssdp IP:PORT (tests; default: the SSDP group) */
+    const char *relays[TSWARM_DHT_MAX_NODES];    /* --relay HOST:PORT: holders that introduce peers to us (BEP 55) */
+    int         relay_count;
+    int         relay_links;                     /* --no-relay-links clears: link to DHT holders as relays */
+    int         test_unreachable;                /* --test-unreachable: no TCP listener, uTP drops unsolicited SYNs */
+    void      (*holders_found)(void *context, const char *endpoint);   /* other holders the announcer finds */
+    void       *holders_context;
     uint16_t    listen_port;                     /* the port put in LSD announces and handshakes (set by the caller) */
     char        state_dir_buffer[4096];
 } tswarm_dht_options;

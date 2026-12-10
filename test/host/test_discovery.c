@@ -102,8 +102,11 @@ static void test_pool(void) {
     tsw_peer_pool_add(&pool, "10.0.0.1:6881", 1);           /* a source already in use */
     tsw_peer_pool_add(&pool, "10.0.0.2:6881", 0);
     tsw_peer_pool_add(&pool, "10.0.0.1:6881", 0);           /* known: not handed out again */
-    TSW_CHECK(tsw_peer_pool_take(&pool, endpoint) == 1 && strcmp(endpoint, "10.0.0.2:6881") == 0);
-    TSW_CHECK(tsw_peer_pool_take(&pool, endpoint) == 0);
+    char relay[128];
+    TSW_CHECK(tsw_peer_pool_take(&pool, endpoint, relay) == 1 && strcmp(endpoint, "10.0.0.2:6881") == 0 && relay[0] == '\0');
+    TSW_CHECK(tsw_peer_pool_take(&pool, endpoint, relay) == 0);
+    tsw_peer_pool_add_via(&pool, "10.0.0.3:6881", "10.0.0.1:6881");
+    TSW_CHECK(tsw_peer_pool_take(&pool, endpoint, relay) == 1 && strcmp(relay, "10.0.0.1:6881") == 0);
     for (int i = 0; i < 2 * TSW_PEER_POOL_MAX; i++) {
         snprintf(endpoint, sizeof endpoint, "10.1.%d.%d:1", i / 250, i % 250);
         tsw_peer_pool_add(&pool, endpoint, 0);

@@ -37,6 +37,7 @@ typedef struct {
     int                   accept_incoming;
     int                   max_connections;   /* 0: TSW_UTP_DEFAULT_MAX_CONNECTIONS */
     int                   max_half_open;     /* 0: TSW_UTP_DEFAULT_MAX_HALF_OPEN */
+    int                   drop_unsolicited;  /* tests: drop SYNs from endpoints we have not connected to (a NAT) */
 } tsw_utp_config;
 
 typedef struct tsw_utp tsw_utp;
@@ -53,6 +54,10 @@ int tsw_utp_receive(tsw_utp *utp, const uint8_t *datagram, size_t length, const 
 /** Connects to host:port; blocks until connected or timeout (no connect may be in flight at tsw_utp_stop).
  *  @return the stream fd (caller closes), or -1. */
 int tsw_utp_connect(tsw_utp *utp, const char *host, uint16_t port, int timeout_ms);
+
+/** BEP 55: starts a connection to host:port in the background to open our NAT towards it (the peer connects to us;
+ *  a connection that does come up is reset). @return 0 when started, -1. */
+int tsw_utp_punch(tsw_utp *utp, const char *host, uint16_t port);
 
 /** Readable when an incoming connection waits in the accept queue. */
 int tsw_utp_accept_poll_fd(const tsw_utp *utp);

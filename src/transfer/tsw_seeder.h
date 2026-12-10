@@ -8,6 +8,7 @@
  *        held manifests with `tsw_get`. One thread per connection. Caps (spec §9, tsw_seed_caps): connections in
  *        total, per IP and still handshaking; a choker picks who is served; upload rate, monthly volume, ratio per
  *        file and active hours are enforced; whole-handshake and whole-message deadlines stop slow senders.
+ *        Relays BEP 55 rendezvous between its peers (tsw_relay).
  *
  * @status None
  * @issues None
@@ -77,6 +78,7 @@ typedef struct {
     int   poll_fd;
     int (*accept)(void *context, struct sockaddr_storage *from);
     void *context;
+    int   datagram;   /* uTP: the peer's source port is the UDP endpoint others can punch to (BEP 55) */
 } tsw_seed_listener;
 
 /** A TCP listener for tsw_seeder_run; listen_fd must outlive the run. */
