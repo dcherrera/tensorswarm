@@ -38,7 +38,7 @@ static int send_handshakes(int fd, const uint8_t key[20]) {
     tsw_byte_buffer body, out;
     tsw_byte_buffer_init(&body);
     tsw_byte_buffer_init(&out);
-    int result = tsw_extended_handshake_encode(NULL, 0, NULL, 0, &body);
+    int result = tsw_extended_handshake_encode(NULL, 0, NULL, 0, 0, &body);
     if (result == 0) tsw_wire_append_extended(&out, 0, body.bytes, body.length);
     if (result == 0) result = out.out_of_memory ? -1 : tsw_tcp_send_all(fd, out.bytes, out.length, FETCH_CONNECT_TIMEOUT_MS);
     tsw_byte_buffer_free(&body);

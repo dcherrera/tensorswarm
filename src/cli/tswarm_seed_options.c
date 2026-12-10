@@ -21,7 +21,7 @@
 void tswarm_seed_options_init(tswarm_seed_options *options) {
     memset(options, 0, sizeof *options);
     tsw_seed_caps_default(&options->caps);
-    options->port = TSWARM_DEFAULT_PORT;
+    options->port = TSWARM_DEFAULT_LISTEN_PORT;
 }
 
 static int parse_count(const char *text, int low, int high, int *out) {
@@ -80,8 +80,10 @@ static void announce_set(tswarm_dht_options *dht, const tsw_seed_set *set, uint1
         snprintf(list->labels[list->count++], sizeof list->labels[0], "K_man");
     }
     for (size_t i = 0; i < set->file_count; i++) tswarm_dht_add_file_keys(list, &set->files[i].record);
-    if (tswarm_dht_start_announcer(dht, list, port) != 0)
+    if (dht->enabled && tswarm_dht_start_announcer(dht, list, port) != 0)
         fprintf(stderr, "tswarm: DHT unavailable; seeding to peers that know this address only\n");
+    if (dht->lsd_enabled && tswarm_lsd_start_holder(dht, list, port) != 0)
+        fprintf(stderr, "tswarm: not announcing on the LAN (LSD unavailable)\n");
     free(list);
 }
 
@@ -91,6 +93,7 @@ int tswarm_seed_serve(tswarm_seed_options *options, tswarm_dht_options *dht, con
         fprintf(stderr, "tswarm: cannot listen on port %ld\n", options->port);
         return 1;
     }
+    options->caps.no_pex = !dht->pex_enabled;
     char monthly_path[4096];
     const char *monthly = tswarm_dht_state_file(dht, "upload_month", monthly_path, sizeof monthly_path) == 0 ? monthly_path : NULL;
     tsw_seeder *seeder = tsw_seeder_new(set, &options->caps, monthly);
@@ -103,7 +106,7 @@ int tswarm_seed_serve(tswarm_seed_options *options, tswarm_dht_options *dht, con
     if (options->caps.ratio > 0) printf(" until ratio %.2f", options->caps.ratio);
     printf("\n");
     fflush(stdout);
-    if (dht->enabled) announce_set(dht, set, (uint16_t)options->port);
+    if (tswarm_discovery_enabled(dht)) announce_set(dht, set, (uint16_t)options->port);
     int result = tsw_seeder_run(seeder, listen_fd, stop_when_ratio_met);
     tsw_seeder_stats stats;
     tsw_seeder_get_stats(seeder, &stats);

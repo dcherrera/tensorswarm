@@ -32,7 +32,8 @@ C11, no dependencies beyond libc and the curl command; the Ingot decoder comes f
     tswarm get --manifest-file M -o DIR                           # the same, with the manifest at hand
     tswarm manifest build <dir> --licence SPDX -o M --ingot       # X.ingot next to X becomes X's Ingot form
 
-`get` looks the file up on the DHT and `seed` announces it there (every 30 minutes) unless `--no-dht` is given;
+`get` looks the file up on the DHT and on the LAN (BEP 14), and `seed` announces it on both (DHT every 30 minutes,
+LAN every 5), unless `--no-dht` / `--no-lsd` is given; peers also pass each other on (PEX, BEP 11; `--no-pex`).
 state (`dht.dat`, `bad_roots`, `upload_month`) lives in `~/.tensorswarm/` (`--state-dir`).
 
 After a verified download, `get` seeds what it fetched until it has uploaded it once (`--seed-ratio 1.0`), then

@@ -18,6 +18,7 @@
 #include "../record/tsw_file_record.h"
 
 #define TSWARM_DHT_MAX_NODES 16
+#define TSWARM_DEFAULT_LISTEN_PORT 6881
 
 typedef struct {
     int         enabled;                         /* --no-dht clears */
@@ -25,12 +26,16 @@ typedef struct {
     const char *state_dir;                       /* --state-dir (default ~/.tensorswarm) */
     const char *nodes[TSWARM_DHT_MAX_NODES];     /* --dht-node HOST:PORT */
     int         node_count;
+    int         lsd_enabled;                     /* --no-lsd clears (BEP 14 on the LAN) */
+    uint16_t    lsd_port;                        /* --lsd-port (tests; default 6771) */
+    int         pex_enabled;                     /* --no-pex clears (BEP 11) */
+    uint16_t    listen_port;                     /* the port put in LSD announces and handshakes (set by the caller) */
     char        state_dir_buffer[4096];
 } tswarm_dht_options;
 
 void tswarm_dht_options_init(tswarm_dht_options *options);
 
-/** Consumes a DHT option at argv[*index]. @return 1 consumed, 0 not a DHT option, -1 bad value. */
+/** Consumes a discovery option (DHT, LSD, PEX) at argv[*index]. @return 1 consumed, 0 not one, -1 bad value. */
 int tswarm_dht_parse_option(int argc, char **argv, int *index, tswarm_dht_options *options);
 
 /** Path of a file in the state directory (created 0700 when missing). @return 0, or -1. */
@@ -43,13 +48,17 @@ int tswarm_dht_state_file(tswarm_dht_options *options, const char *name, char *p
 int tswarm_dht_find_peers(tswarm_dht_options *options, const tsw_file_record *record, int have_root,
                           char (*endpoints)[128], int count, int max);
 
-/** A read-only DHT node kept open for many lookups (one model's files). */
+/** @return 1 when the DHT or LSD is on. */
+int tswarm_discovery_enabled(const tswarm_dht_options *options);
+
+/** A read-only DHT node and an LSD node kept open for many lookups (one model's files); either may be off. */
 typedef struct tswarm_dht_session tswarm_dht_session;
 
-/** Starts the node and waits for a routing table. @return the session, or NULL (DHT unavailable). */
+/** Starts the nodes (DHT: waits for a routing table). @return the session, or NULL (DHT and LSD both unavailable). */
 tswarm_dht_session *tswarm_dht_session_open(tswarm_dht_options *options);
 
-/** Looks up one 20-byte key; appends new "host:port" holders up to max. @return endpoints now held. */
+/** Looks up one 20-byte key on the DHT and the LAN (LSD: waits briefly when nothing else was found); appends new
+ *  "host:port" holders up to max. @return endpoints now held. */
 int tswarm_dht_session_find(tswarm_dht_session *session, const uint8_t key[20], const char *label, char (*endpoints)[128],
                             int count, int max);
 
@@ -70,6 +79,9 @@ void tswarm_dht_add_file_keys(tswarm_dht_announce_list *list, const tsw_file_rec
 
 /** Starts a full DHT node on `port` that announces every key of the list every 30 minutes. @return 0, or -1. */
 int tswarm_dht_start_announcer(tswarm_dht_options *options, const tswarm_dht_announce_list *list, uint16_t port);
+
+/** Starts an LSD node that holds every key of the list for the life of the process. @return 0, or -1. */
+int tswarm_lsd_start_holder(tswarm_dht_options *options, const tswarm_dht_announce_list *list, uint16_t port);
 
 /** `tswarm dht lookup <sha256> [--size N --root HEX]` and `tswarm dht node --listen PORT`. */
 int tswarm_dht_command(int argc, char **argv);

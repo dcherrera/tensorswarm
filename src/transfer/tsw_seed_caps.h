@@ -36,6 +36,7 @@ typedef struct {
     int      max_handshaking;        /* connections still in the BEP 3 handshake */
     int      upload_slots;           /* regular unchoke slots (+ 1 optimistic) */
     int      max_files;
+    int      no_pex;                 /* do not tell peers about each other (BEP 11) */
 } tsw_seed_caps;
 
 void tsw_seed_caps_default(tsw_seed_caps *caps);

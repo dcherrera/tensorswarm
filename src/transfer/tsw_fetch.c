@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #define FETCH_WINDOW_PIECES 64u
@@ -49,11 +50,19 @@ typedef struct {
     char                     part_path[4096];
     char                     state_path[4096];
     tsw_rate_limiter         download_limiter;
+    tsw_peer_pool            pex_pool;
+    tsw_peer_source_options  peer_options;
+    uint8_t                  key[20];
+    tsw_peer_source         *peers;             /* FETCH_MAX_SOURCES slots; peer_count used */
+    int                      peer_count;
+    struct fetch_worker     *workers;           /* 3 * FETCH_MAX_SOURCES slots */
+    pthread_t               *threads;
+    int                      threads_started;
     pthread_mutex_t          lock;
     pthread_cond_t           changed;
 } fetch_job;
 
-typedef struct {
+typedef struct fetch_worker {
     fetch_job       *job;
     tsw_peer_source *peer;     /* NULL for a web seed */
     const char      *url;
@@ -232,17 +241,18 @@ static int hash_pieces_in_order(fetch_job *job, tsw_sha256_context *sha) {
 }
 
 typedef struct {
-    tsw_peer_source source;
-    const char     *endpoint;
-    const uint8_t  *key;
-    uint64_t        piece_count;
-    int             opened;
-    int             thread_started;
+    tsw_peer_source                source;
+    const char                    *endpoint;
+    const uint8_t                 *key;
+    uint64_t                       piece_count;
+    const tsw_peer_source_options *options;
+    int                            opened;
+    int                            thread_started;
 } peer_open_job;
 
 static void *open_peer_thread(void *argument) {
     peer_open_job *job = argument;
-    job->opened = tsw_peer_source_open(&job->source, job->endpoint, job->key, job->piece_count) == 0;
+    job->opened = tsw_peer_source_open(&job->source, job->endpoint, job->key, job->piece_count, job->options) == 0;
     if (!job->opened) tsw_peer_source_close(&job->source);
     return NULL;
 }
@@ -293,8 +303,7 @@ static int choose_claimed_root(fetch_job *job, const peer_open_job *jobs, int co
 /* Opens all peers at once (dead DHT peers cost one connect timeout, not one each); keeps those that agree. */
 static int open_peers(fetch_job *job, tsw_peer_source *peers, int *peer_count) {
     const tsw_fetch_request *request = job->request;
-    uint8_t key[20];
-    tsw_file_record_lookup_key(request->sha256, key);
+    const uint8_t *key = job->key;
     int count = request->peer_count < FETCH_MAX_SOURCES ? request->peer_count : FETCH_MAX_SOURCES;
     peer_open_job *jobs = calloc((size_t)(count ? count : 1), sizeof *jobs);
     pthread_t *threads = calloc((size_t)(count ? count : 1), sizeof *threads);
@@ -304,7 +313,9 @@ static int open_peers(fetch_job *job, tsw_peer_source *peers, int *peer_count) {
         return -1;
     }
     for (int i = 0; i < count; i++) {
-        jobs[i] = (peer_open_job){ .endpoint = request->peer_endpoints[i], .key = key, .piece_count = job->piece_count };
+        jobs[i] = (peer_open_job){ .endpoint = request->peer_endpoints[i], .key = key, .piece_count = job->piece_count,
+                                   .options = &job->peer_options };
+        tsw_peer_pool_add(&job->pex_pool, request->peer_endpoints[i], 1);
         jobs[i].thread_started = pthread_create(&threads[i], NULL, open_peer_thread, &jobs[i]) == 0;
         if (!jobs[i].thread_started) open_peer_thread(&jobs[i]);
     }
@@ -391,30 +402,99 @@ static void resume_earlier_pieces(fetch_job *job) {
     free(buffer);
 }
 
-static int start_workers(fetch_job *job, tsw_peer_source *peers, int peer_count, fetch_worker *workers, pthread_t *threads) {
+/* Under no lock: starts one worker thread; the worker slot must already be filled. */
+static void start_worker(fetch_job *job, fetch_worker *worker) {
+    pthread_mutex_lock(&job->lock);
+    job->live_workers++;
+    pthread_mutex_unlock(&job->lock);
+    if (pthread_create(&job->threads[job->threads_started], NULL, worker_thread, worker) == 0) job->threads_started++;
+    else worker_leave(job, -1, 0);
+}
+
+static int start_workers(fetch_job *job) {
     int count = 0;
-    for (int i = 0; i < peer_count; i++) {
-        peers[i].download_limiter = &job->download_limiter;
-        workers[count++] = (fetch_worker){ job, &peers[i], NULL, peers[i].endpoint };
+    for (int i = 0; i < job->peer_count; i++) {
+        job->peers[i].download_limiter = &job->download_limiter;
+        job->workers[count++] = (fetch_worker){ job, &job->peers[i], NULL, job->peers[i].endpoint };
     }
     int streams = job->request->web_streams > 0 ? job->request->web_streams : TSW_FETCH_DEFAULT_WEB_STREAMS;
     if (streams > TSW_FETCH_MAX_WEB_STREAMS) streams = TSW_FETCH_MAX_WEB_STREAMS;
     for (int i = 0; i < job->request->web_count; i++)
-        for (int stream = 0; stream < streams && count < 3 * FETCH_MAX_SOURCES; stream++)
-            workers[count++] = (fetch_worker){ job, NULL, job->request->web_urls[i], job->request->web_urls[i] };
-    int started = 0;
-    for (int i = 0; i < count; i++) {
-        pthread_mutex_lock(&job->lock);
-        job->live_workers++;
-        pthread_mutex_unlock(&job->lock);
-        if (pthread_create(&threads[started], NULL, worker_thread, &workers[i]) == 0) started++;
-        else worker_leave(job, -1, 0);
+        for (int stream = 0; stream < streams && count < 2 * FETCH_MAX_SOURCES + job->peer_count; stream++)
+            job->workers[count++] = (fetch_worker){ job, NULL, job->request->web_urls[i], job->request->web_urls[i] };
+    for (int i = 0; i < count; i++) start_worker(job, &job->workers[i]);
+    return count;
+}
+
+static int job_over(fetch_job *job) {
+    pthread_mutex_lock(&job->lock);
+    int over = job->disk_error || job->hash_cursor >= job->piece_count;
+    pthread_mutex_unlock(&job->lock);
+    return over;
+}
+
+/* Opens one peer learned by PEX; keeps it only if it describes this file with this root. @return 0 kept, -1. */
+static int recruit_peer(fetch_job *job, const char *endpoint, int *worker_count) {
+    tsw_peer_source *source = &job->peers[job->peer_count];
+    if (tsw_peer_source_open(source, endpoint, job->key, job->piece_count, &job->peer_options) != 0) {
+        tsw_peer_source_close(source);
+        return -1;
     }
-    return started;
+    const tsw_file_record *remote = &source->remote.record;
+    if (!source->remote.has_record || remote->size != job->request->size || memcmp(remote->sha256, job->request->sha256, 32) != 0 ||
+        memcmp(remote->pieces_root, job->root, 32) != 0) {
+        fprintf(stderr, "tswarm: peer %s (from PEX) describes a different file; dropped\n", endpoint);
+        tsw_peer_source_close(source);
+        return -1;
+    }
+    fprintf(stderr, "tswarm: peer %s from PEX added as a source\n", endpoint);
+    source->download_limiter = &job->download_limiter;
+    job->peer_count++;
+    job->report->peers_from_pex++;
+    fetch_worker *worker = &job->workers[(*worker_count)++];
+    *worker = (fetch_worker){ job, source, NULL, source->endpoint };
+    start_worker(job, worker);
+    return 0;
+}
+
+typedef struct {
+    fetch_job *job;
+    int        worker_count;   /* worker slots in use */
+} recruiter;
+
+/* Sleeps until the job changes (a piece, the end) or milliseconds pass. */
+static void wait_for_change(fetch_job *job, int milliseconds) {
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_nsec += (long)milliseconds * 1000000L;
+    until.tv_sec += until.tv_nsec / 1000000000L;
+    until.tv_nsec %= 1000000000L;
+    pthread_mutex_lock(&job->lock);
+    if (!job->disk_error && job->hash_cursor < job->piece_count) pthread_cond_timedwait(&job->changed, &job->lock, &until);
+    pthread_mutex_unlock(&job->lock);
+}
+
+/* Opens peers that other peers told us about (BEP 11) while the download runs. */
+static void *recruiter_thread(void *argument) {
+    recruiter *state = argument;
+    fetch_job *job = state->job;
+    while (!job_over(job)) {
+        char endpoint[128];
+        int took = 0;
+        while (job->peer_count < FETCH_MAX_SOURCES && state->worker_count < 3 * FETCH_MAX_SOURCES && !job_over(job) &&
+               tsw_peer_pool_take(&job->pex_pool, endpoint)) {
+            recruit_peer(job, endpoint, &state->worker_count);
+            took = 1;
+        }
+        if (!took) wait_for_change(job, 500);
+    }
+    return NULL;
 }
 
 /* Decides how pieces are verified; opens peers, gets the piece layer. @return 0, or -1. */
-static int prepare_verification(fetch_job *job, tsw_peer_source *peers, int *peer_count) {
+static int prepare_verification(fetch_job *job) {
+    tsw_peer_source *peers = job->peers;
+    int *peer_count = &job->peer_count;
     const tsw_fetch_request *request = job->request;
     if (request->have_root) memcpy(job->root, request->root, 32);
     open_peers(job, peers, peer_count);
@@ -462,21 +542,28 @@ static int run_job(fetch_job *job) {
     tsw_peer_source peers[FETCH_MAX_SOURCES];
     fetch_worker workers[3 * FETCH_MAX_SOURCES];
     pthread_t threads[3 * FETCH_MAX_SOURCES];
-    int peer_count = 0, result = -1;
-    if (prepare_verification(job, peers, &peer_count) == 0) {
+    job->peers = peers;
+    job->workers = workers;
+    job->threads = threads;
+    int result = -1;
+    if (prepare_verification(job) == 0) {
         resume_earlier_pieces(job);
         tsw_sha256_context sha;
         tsw_sha256_init(&sha);
-        int started = start_workers(job, peers, peer_count, workers, threads);
+        recruiter state = { job, start_workers(job) };
+        pthread_t recruiter_id;
+        int recruiting = !job->request->no_pex && job->verify_pieces && job->peer_count > 0 &&
+                         pthread_create(&recruiter_id, NULL, recruiter_thread, &state) == 0;
         result = hash_pieces_in_order(job, &sha);
         pthread_mutex_lock(&job->lock);
         if (result != 0) job->disk_error = 1;   /* tells waiting workers to stop */
         pthread_cond_broadcast(&job->changed);
         pthread_mutex_unlock(&job->lock);
-        for (int i = 0; i < started; i++) pthread_join(threads[i], NULL);
+        if (recruiting) pthread_join(recruiter_id, NULL);
+        for (int i = 0; i < job->threads_started; i++) pthread_join(threads[i], NULL);
         if (result == 0) result = finish_file(job, &sha);
     }
-    for (int i = 0; i < peer_count; i++) tsw_peer_source_close(&peers[i]);
+    for (int i = 0; i < job->peer_count; i++) tsw_peer_source_close(&peers[i]);
     return result;
 }
 
@@ -503,7 +590,11 @@ int tsw_fetch_run(const tsw_fetch_request *request, tsw_fetch_report *report) {
     pthread_mutex_init(&job.lock, NULL);
     pthread_cond_init(&job.changed, NULL);
     tsw_rate_limiter_init(&job.download_limiter, request->download_rate);
+    tsw_peer_pool_init(&job.pex_pool);
+    tsw_file_record_lookup_key(request->sha256, job.key);
+    job.peer_options = (tsw_peer_source_options){ request->listen_port, request->no_pex ? NULL : &job.pex_pool };
     int result = run_job(&job);
+    tsw_peer_pool_destroy(&job.pex_pool);
     tsw_rate_limiter_destroy(&job.download_limiter);
     pthread_cond_destroy(&job.changed);
     pthread_mutex_destroy(&job.lock);

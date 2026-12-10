@@ -90,15 +90,20 @@ static void check_extended_handshake(void) {
     record.size = 1503300328;
     tsw_byte_buffer out;
     tsw_byte_buffer_init(&out);
-    TSW_CHECK(tsw_extended_handshake_encode(&record, 250, NULL, 0, &out) == 0);
+    TSW_CHECK(tsw_extended_handshake_encode(&record, 250, NULL, 0, 51413, &out) == 0);
     tsw_extended_handshake decoded;
     TSW_CHECK(tsw_extended_handshake_decode(out.bytes, out.length, &decoded) == 0);
     TSW_CHECK(decoded.has_record && decoded.record.size == record.size && decoded.request_queue_depth == 250);
+    TSW_CHECK(decoded.listen_port == 51413 && decoded.pex_id == TSW_PEX_LOCAL_EXTENSION_ID);
     TSW_CHECK(memcmp(decoded.record.pieces_root, record.pieces_root, 32) == 0);
     tsw_byte_buffer_free(&out);
 
     const char *stock = "d1:md11:ut_metadatai2ee1:pi6881e1:v13:qBittorrent 5e";
     TSW_CHECK(tsw_extended_handshake_decode((const uint8_t *)stock, strlen(stock), &decoded) == 0 && !decoded.has_record);
+    TSW_CHECK(decoded.listen_port == 6881 && decoded.pex_id == 0);
+    const char *stock_pex = "d1:md6:ut_pexi1ee1:pi70000ee";   /* port out of range: not taken */
+    TSW_CHECK(tsw_extended_handshake_decode((const uint8_t *)stock_pex, strlen(stock_pex), &decoded) == 0);
+    TSW_CHECK(decoded.pex_id == 1 && decoded.listen_port == 0);
     const char *short_root = "d3:tswd4:root2:ab6:sha2562:cd4:sizei5eee";
     TSW_CHECK(tsw_extended_handshake_decode((const uint8_t *)short_root, strlen(short_root), &decoded) == 0 && !decoded.has_record);
 }
@@ -109,10 +114,11 @@ static void check_manifest_handshake(void) {
     memset(ids[1], 0x0b, 32);
     tsw_byte_buffer out;
     tsw_byte_buffer_init(&out);
-    TSW_CHECK(tsw_extended_handshake_encode(NULL, 0, (const uint8_t (*)[32])ids, 2, &out) == 0);
+    TSW_CHECK(tsw_extended_handshake_encode(NULL, 0, (const uint8_t (*)[32])ids, 2, 0, &out) == 0);
     tsw_extended_handshake decoded;
     TSW_CHECK(tsw_extended_handshake_decode(out.bytes, out.length, &decoded) == 0);
     TSW_CHECK(!decoded.has_record && decoded.tsw_get_id == TSW_GET_LOCAL_EXTENSION_ID && decoded.manifest_count == 2);
+    TSW_CHECK(decoded.listen_port == 0);
     TSW_CHECK(decoded.manifests[1][0] == 0x0b);
     tsw_byte_buffer_free(&out);
     const char *bad_id = "d1:md7:tsw_geti300eee";

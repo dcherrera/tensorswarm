@@ -16,8 +16,6 @@
 #include "tswarm_dht_commands.h"
 #include "../transfer/tsw_seeder.h"
 
-#define TSWARM_DEFAULT_PORT 6881
-
 #define TSWARM_SEED_OPTIONS_USAGE \
     "Seeding options: --listen PORT  --no-seed (get: exit after the download)  --seed-ratio X (get default 1.0,\n" \
     "  seed default 0 = no limit)  --max-upload-rate R  --max-download-rate R  --monthly-upload SIZE  --seed-hours A-B\n" \

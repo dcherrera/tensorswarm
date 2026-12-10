@@ -21,22 +21,26 @@
 #define TSW_CLIENT_VERSION            "TensorSwarm 0.1"
 #define TSW_HANDSHAKE_MAX_MANIFESTS   32
 #define TSW_GET_LOCAL_EXTENSION_ID    1     /* the id we ask peers to use for `tsw_get` messages sent to us */
+#define TSW_PEX_LOCAL_EXTENSION_ID    2     /* the id we ask peers to use for `ut_pex` (BEP 11) messages sent to us */
 
 typedef struct {
     int             has_record;
     tsw_file_record record;
     uint32_t        request_queue_depth;    /* reqq; 0 when absent */
     uint8_t         tsw_get_id;             /* peer's id for `tsw_get` (m.tsw_get); 0: not supported */
+    uint8_t         pex_id;                 /* peer's id for `ut_pex` (m.ut_pex); 0: not supported */
+    uint16_t        listen_port;            /* `p`: the port the peer accepts connections on; 0: not told */
     int             manifest_count;
     uint8_t         manifests[TSW_HANDSHAKE_MAX_MANIFESTS][32];
 } tsw_extended_handshake;
 
 /**
  * Encodes our extended handshake. record may be NULL (manifest-only connection); manifest_ids lists up to
- * TSW_HANDSHAKE_MAX_MANIFESTS ids we serve (extra ones are left out). @return 0, or -1.
+ * TSW_HANDSHAKE_MAX_MANIFESTS ids we serve (extra ones are left out); listen_port 0 leaves `p` out. @return 0, or -1.
  */
 int tsw_extended_handshake_encode(const tsw_file_record *record, uint32_t request_queue_depth,
-                                  const uint8_t (*manifest_ids)[32], int manifest_count, tsw_byte_buffer *out);
+                                  const uint8_t (*manifest_ids)[32], int manifest_count, uint16_t listen_port,
+                                  tsw_byte_buffer *out);
 
 /** Decodes a peer's extended handshake; unknown or malformed optional fields are ignored. @return 0, or -1. */
 int tsw_extended_handshake_decode(const uint8_t *body, size_t length, tsw_extended_handshake *handshake);

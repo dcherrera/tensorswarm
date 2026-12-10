@@ -12,6 +12,8 @@
 #include "tswarm_dht_commands.h"
 #include "../dht/tsw_dht_runner.h"
 #include "../hash/tsw_hex.h"
+#include "../net/tsw_clock.h"
+#include "../net/tsw_lsd.h"
 
 #include <errno.h>
 #include <pthread.h>
@@ -26,17 +28,31 @@
 #define DHT_LOOKUP_TIMEOUT_MS  45000
 #define DHT_REANNOUNCE_SECONDS (30 * 60)    /* libtorrent practice; BEP 5 sets no peer TTL (spec §5) */
 #define DHT_MAX_FOUND          (2 * TSW_DHT_LOOKUP_MAX_PEERS)
+#define LSD_WAIT_MS            2000    /* answers to a LAN search, when nothing else was found */
 
 void tswarm_dht_options_init(tswarm_dht_options *options) {
     memset(options, 0, sizeof *options);
     options->enabled = 1;
     options->use_public_routers = 1;
+    options->lsd_enabled = 1;
+    options->pex_enabled = 1;
+}
+
+int tswarm_discovery_enabled(const tswarm_dht_options *options) {
+    return options->enabled || options->lsd_enabled;
 }
 
 int tswarm_dht_parse_option(int argc, char **argv, int *index, tswarm_dht_options *options) {
     const char *option = argv[*index];
     if (strcmp(option, "--no-dht") == 0) options->enabled = 0;
     else if (strcmp(option, "--no-public-bootstrap") == 0) options->use_public_routers = 0;
+    else if (strcmp(option, "--no-lsd") == 0) options->lsd_enabled = 0;
+    else if (strcmp(option, "--no-pex") == 0) options->pex_enabled = 0;
+    else if (strcmp(option, "--lsd-port") == 0) {
+        long port = *index + 1 < argc ? strtol(argv[++*index], NULL, 10) : 0;
+        if (port <= 0 || port > 65535) return -1;
+        options->lsd_port = (uint16_t)port;
+    }
     else if (strcmp(option, "--dht-node") == 0 || strcmp(option, "--state-dir") == 0) {
         if (*index + 1 >= argc) return -1;
         const char *value = argv[++*index];
@@ -91,34 +107,53 @@ static void print_lookup(const char *what, int peers, const tsw_dht_lookup_summa
 
 struct tswarm_dht_session {
     tsw_dht_runner     *runner;
+    tsw_lsd            *lsd;
     tsw_dht_found_peer *found;
 };
+
+static tsw_lsd *open_lsd(const tswarm_dht_options *options, uint16_t port) {
+    tsw_lsd_config config = { .announce_port = port ? port : TSWARM_DEFAULT_LISTEN_PORT, .group_port = options->lsd_port };
+    return tsw_lsd_start(&config);
+}
 
 tswarm_dht_session *tswarm_dht_session_open(tswarm_dht_options *options) {
     tswarm_dht_session *session = calloc(1, sizeof *session);
     if (!session) return NULL;
-    session->runner = open_runner(options, 0, 1);
     session->found = malloc(DHT_MAX_FOUND * sizeof *session->found);
-    if (!session->runner || !session->found) {
+    if (options->enabled) session->runner = open_runner(options, 0, 1);
+    if (options->lsd_enabled) session->lsd = open_lsd(options, options->listen_port);
+    if (!session->found || (!session->runner && !session->lsd)) {
         tswarm_dht_session_close(session);
         return NULL;
     }
-    printf("dht: %d nodes in the routing table\n", tsw_dht_runner_wait_ready(session->runner, DHT_READY_NODES, DHT_READY_TIMEOUT_MS));
+    if (session->runner)
+        printf("dht: %d nodes in the routing table\n", tsw_dht_runner_wait_ready(session->runner, DHT_READY_NODES, DHT_READY_TIMEOUT_MS));
     fflush(stdout);
     return session;
 }
 
 int tswarm_dht_session_find(tswarm_dht_session *session, const uint8_t key[20], const char *label, char (*endpoints)[128],
                             int count, int max) {
-    tsw_dht_lookup_summary summary;
-    int got = tsw_dht_runner_lookup(session->runner, key, 0, session->found, DHT_MAX_FOUND, DHT_LOOKUP_TIMEOUT_MS, &summary);
-    print_lookup(label, got, &summary);
+    if (session->lsd) tsw_lsd_want(session->lsd, key);
+    if (session->runner) {
+        tsw_dht_lookup_summary summary;
+        int got = tsw_dht_runner_lookup(session->runner, key, 0, session->found, DHT_MAX_FOUND, DHT_LOOKUP_TIMEOUT_MS, &summary);
+        print_lookup(label, got, &summary);
+        count = append_endpoints(session->found, got, endpoints, count, max);
+    }
+    if (session->lsd) {
+        if (count == 0) tsw_clock_sleep_ms(LSD_WAIT_MS);
+        int before = count;
+        count = tsw_lsd_peers(session->lsd, key, endpoints, count, max);
+        printf("lsd: %s: %d peers on the LAN\n", label, count - before);
+    }
     fflush(stdout);
-    return append_endpoints(session->found, got, endpoints, count, max);
+    return count;
 }
 
 void tswarm_dht_session_close(tswarm_dht_session *session) {
     if (!session) return;
+    tsw_lsd_stop(session->lsd);
     if (session->runner) {
         tsw_dht_stats stats;
         tsw_dht_runner_stats(session->runner, &stats);
@@ -193,6 +228,13 @@ int tswarm_dht_start_announcer(tswarm_dht_options *options, const tswarm_dht_ann
     }
     pthread_detach(thread);   /* runs for the life of `tswarm seed` */
     return 0;
+}
+
+int tswarm_lsd_start_holder(tswarm_dht_options *options, const tswarm_dht_announce_list *list, uint16_t port) {
+    tsw_lsd *lsd = open_lsd(options, port);
+    if (!lsd) return -1;
+    for (int k = 0; k < list->count; k++) tsw_lsd_hold(lsd, list->keys[k]);
+    return 0;   /* runs for the life of the seeding process */
 }
 
 /* `--key HEX`: a raw 20-byte DHT key (any torrent's v1 infohash), for measuring the DHT itself. */

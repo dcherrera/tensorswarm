@@ -35,6 +35,8 @@ typedef struct {
     int          web_streams;         /* parallel ranges per web seed (0: TSW_FETCH_DEFAULT_WEB_STREAMS) */
     const char  *bad_roots_path;      /* claimed roots that failed a check (spec §6.2); NULL: not kept */
     uint64_t     download_rate;       /* bytes/s over all sources, 0: unlimited (spec §9) */
+    uint16_t     listen_port;         /* told to peers (BEP 10 `p`) so they can pass us on by PEX; 0: none */
+    int          no_pex;              /* ignore peers' PEX messages (BEP 11); default: open them as more sources */
     /* optional: every verified piece, in file order, as the final hash reads it (the Ingot decoder); non-zero stops */
     int        (*verified_prefix)(void *context, const uint8_t *bytes, size_t length);
     void        *verified_prefix_context;
@@ -46,6 +48,7 @@ typedef struct {
     uint64_t pieces_reused;           /* verified pieces kept from an earlier `.part` */
     int      sources_dropped;         /* sources that sent a bad piece */
     int      root_was_claimed;        /* root came from a peer, not the caller */
+    int      peers_from_pex;          /* sources added during the download from peers' PEX messages */
 } tsw_fetch_report;
 
 /** @return 0 when the file is in place with the publisher's sha256, -1 otherwise (reason on stderr). */

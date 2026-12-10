@@ -43,13 +43,13 @@ ID=$(sed -n 's/^manifest //p' "$WORK/build.log")
 check "build --ingot: model.safetensors carries an Ingot form" has "$WORK/show.log" "file model.safetensors weights .* ingot"
 check "build --ingot: the .ingot is not a file of its own" [ "$(grep -c '^file ' "$WORK/show.log")" -eq 3 ]
 
-"$TSWARM" seed "$MODEL" --manifest "$WORK/model.tswm" --listen "$BASE" --no-dht > "$WORK/seed.log" 2>&1 & pids="$pids $!"
+"$TSWARM" seed "$MODEL" --manifest "$WORK/model.tswm" --listen "$BASE" --no-dht --no-lsd > "$WORK/seed.log" 2>&1 & pids="$pids $!"
 sleep 3
 check "seed: the .ingot is served too" has "$WORK/seed.log" "serving model.safetensors.ingot"
 
 get_model() {   # get_model <name> <args...>
     name=$1; shift
-    "$TSWARM" get "$@" -o "$WORK/$name" --no-dht --no-seed --state-dir "$WORK/state" > "$WORK/$name.log" 2>&1
+    "$TSWARM" get "$@" -o "$WORK/$name" --no-dht --no-lsd --no-seed --state-dir "$WORK/state" > "$WORK/$name.log" 2>&1
 }
 
 get_model peer "tswarm:m/$ID" --peer "127.0.0.1:$BASE"
