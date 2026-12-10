@@ -56,6 +56,7 @@ typedef struct {
 } seeder_known_peer;
 
 struct tsw_seeder {
+    const volatile sig_atomic_t *stop_flag;
     tsw_seed_set       set;
     tsw_seed_caps      caps;
     pthread_mutex_t    lock;
@@ -588,6 +589,7 @@ int tsw_seeder_run(tsw_seeder *seeder, const tsw_seed_listener *listeners, int l
     if (listener_count < 1 || listener_count > SEEDER_MAX_LISTENERS) return -1;
     for (;;) {
         if (review_caps(seeder) && stop_when_ratio_met) return 0;
+        if (seeder->stop_flag && *seeder->stop_flag) return 1;
         struct pollfd watch[SEEDER_MAX_LISTENERS];
         for (int i = 0; i < listener_count; i++) watch[i] = (struct pollfd){ listeners[i].poll_fd, POLLIN, 0 };
         int ready = poll(watch, (nfds_t)listener_count, SEEDER_POLL_MS);
@@ -602,6 +604,8 @@ int tsw_seeder_run(tsw_seeder *seeder, const tsw_seed_listener *listeners, int l
         }
     }
 }
+
+void tsw_seeder_set_stop_flag(tsw_seeder *seeder, const volatile sig_atomic_t *flag) { seeder->stop_flag = flag; }
 
 void tsw_seeder_get_stats(tsw_seeder *seeder, tsw_seeder_stats *stats) {
     pthread_mutex_lock(&seeder->lock);

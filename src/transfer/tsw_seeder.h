@@ -19,6 +19,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <signal.h>
 #include <sys/socket.h>
 
 #include "../record/tsw_file_record.h"
@@ -83,11 +84,14 @@ tsw_seed_listener tsw_seed_tcp_listener(int *listen_fd);
 
 /**
  * Accept loop over the listeners (TCP, uTP). @param stop_when_ratio_met return once every file met its ratio target
- * (needs caps->ratio > 0). @return 0 when stopped that way, -1 on a fatal accept error.
+ * (needs caps->ratio > 0). @return 0 when stopped that way, 1 when the stop flag was set, -1 on a fatal accept error.
  */
 int tsw_seeder_run(tsw_seeder *seeder, const tsw_seed_listener *listeners, int listener_count, int stop_when_ratio_met);
 
 void tsw_seeder_get_stats(tsw_seeder *seeder, tsw_seeder_stats *stats);
+
+/** tsw_seeder_run returns 1 soon after *flag becomes non-zero (set from a signal handler). */
+void tsw_seeder_set_stop_flag(tsw_seeder *seeder, const volatile sig_atomic_t *flag);
 
 /** Stops the connections (waits for them), saves the monthly counter, frees. NULL is a no-op. */
 void tsw_seeder_free(tsw_seeder *seeder);

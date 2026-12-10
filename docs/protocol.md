@@ -132,6 +132,18 @@ Limits: 255 packets / 306,000 bytes queued to send and 306,000 bytes held on rec
 window; packets past it are dropped), 128 connections, 32 half-open; an incoming connection is accepted only after its
 first data packet acks our random sequence number (so a spoofed SYN costs one small table entry for 10 s).
 
+### 4.7 Port mapping (opt-in)
+
+`--map-port` asks the home gateway to forward the listen port, TCP and UDP: PCP MAP (RFC 6887, lifetime 7200 s,
+random nonce kept for renewals and the delete), then NAT-PMP (RFC 6886) when the gateway answers "unsupported
+version" or nothing, then UPnP IGD (SSDP search, WANIPConnection:1/2 or WANPPPConnection:1, lease 3600 s, lease 0 when
+the device takes only permanent leases). The gateway is the default route's (`--nat-gateway` overrides). Mappings are
+renewed at half their lifetime and deleted on SIGINT / SIGTERM; a mapped external port different from the listen
+port is the one announced on the DHT. Untrusted input: PCP / NAT-PMP replies must match the request (version,
+response bit, opcode, nonce, protocol, internal port); UPnP description and control URLs must be plain http on the
+IPv4 address that answered the search; HTTP responses are capped at 64 KiB (8 KiB of headers), chunked coding is
+checked, element values must be printable ASCII without `<`, `&` or `"`.
+
 ## 5. Verification
 
 1. The piece layer (from `hashes`) must hash to the root (zero-padded to a power of two) before any piece is used.
