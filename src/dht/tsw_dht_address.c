@@ -28,7 +28,7 @@ int tsw_dht_address_from_compact(const uint8_t *compact, size_t length, tsw_dht_
     return address->port ? 0 : -1;
 }
 
-size_t tsw_dht_address_to_compact(const tsw_dht_address *address, uint8_t out[TSW_DHT_COMPACT_V6]) {
+size_t tsw_dht_address_to_compact(const tsw_dht_address *address, uint8_t *out) {
     size_t ip_length = address->family == 4 ? 4 : 16;
     memcpy(out, address->ip, ip_length);
     out[ip_length] = (uint8_t)(address->port >> 8);

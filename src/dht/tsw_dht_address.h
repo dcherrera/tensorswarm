@@ -29,8 +29,8 @@ typedef struct {
 /** Reads a 6- or 18-byte compact endpoint. @return 0, or -1 for another length or port 0. */
 int tsw_dht_address_from_compact(const uint8_t *compact, size_t length, tsw_dht_address *address);
 
-/** Writes the compact form. @return bytes written (6 or 18). */
-size_t tsw_dht_address_to_compact(const tsw_dht_address *address, uint8_t out[TSW_DHT_COMPACT_V6]);
+/** Writes the compact form (out holds 6 bytes for IPv4, 18 for IPv6). @return bytes written. */
+size_t tsw_dht_address_to_compact(const tsw_dht_address *address, uint8_t *out);
 
 int       tsw_dht_address_from_sockaddr(const struct sockaddr *socket_address, tsw_dht_address *address);
 socklen_t tsw_dht_address_to_sockaddr(const tsw_dht_address *address, struct sockaddr_storage *out);
