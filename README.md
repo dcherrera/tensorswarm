@@ -20,10 +20,11 @@ C11, no dependencies beyond libc and the curl command. Runs on x86-64-v2 (no AVX
     tswarm record <file>                       # sha256, size, BEP 52 pieces root, canonical v2 infohash
     tswarm seed <file> --listen 6881           # serve a file to peers
     tswarm get <sha256> --size N -o PATH \
-        [--root HEX] [--peer HOST:PORT]... [--web URL]...
+        [--root HEX] [--peer HOST:PORT]... [--web URL]... [--web-streams N]
 
 Every piece is checked against the file's Merkle root before it is written, and the whole file against the
 publisher's sha256 before it is moved into place.
+The wire format, canonical torrent and lookup keys are in [docs/protocol.md](docs/protocol.md).
 
 ## Contributing
 

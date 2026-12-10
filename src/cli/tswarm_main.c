@@ -29,7 +29,7 @@ static int print_usage(void) {
             "usage: tswarm record <file>\n"
             "       tswarm seed <file> [--listen PORT]\n"
             "       tswarm get <sha256> --size N -o PATH [--root HEX] [--peer HOST:PORT]... [--web URL]...\n"
-            "                  [--web-protocols CURL_PROTO]\n");
+            "                  [--web-streams N] [--web-protocols CURL_PROTO]\n");
     return 2;
 }
 
@@ -96,6 +96,10 @@ static int parse_get_options(int argc, char **argv, tsw_fetch_request *request, 
         } else if (strcmp(option, "--peer") == 0 && request->peer_count < CLI_MAX_SOURCES) peers[request->peer_count++] = value;
         else if (strcmp(option, "--web") == 0 && request->web_count < CLI_MAX_SOURCES) webs[request->web_count++] = value;
         else if (strcmp(option, "--web-protocols") == 0) request->web_protocols = value;
+        else if (strcmp(option, "--web-streams") == 0) {
+            request->web_streams = atoi(value);
+            if (request->web_streams < 1 || request->web_streams > TSW_FETCH_MAX_WEB_STREAMS) return -1;
+        }
         else return -1;
     }
     return (request->size > 0 && request->output_path) ? 0 : -1;

@@ -17,6 +17,9 @@
 
 #include <stdint.h>
 
+#define TSW_FETCH_DEFAULT_WEB_STREAMS 4
+#define TSW_FETCH_MAX_WEB_STREAMS     16
+
 typedef struct {
     const char  *output_path;
     uint8_t      sha256[32];
@@ -28,6 +31,7 @@ typedef struct {
     const char **web_urls;
     int          web_count;
     const char  *web_protocols;       /* curl --proto, default "=https" */
+    int          web_streams;         /* parallel ranges per web seed (0: TSW_FETCH_DEFAULT_WEB_STREAMS) */
 } tsw_fetch_request;
 
 typedef struct {

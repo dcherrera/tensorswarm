@@ -6,8 +6,9 @@
  *        Bytes are unverified here; tsw_fetch checks them like peer data.
  *
  * @status None
- * @issues One curl process per range (per 4 MiB piece).
- * @todo Back off on 429/503 (spec §7).
+ * @issues One curl process per range (per 4 MiB piece); tsw_fetch runs several per web seed in parallel. 429 / 503
+ *         are retried by curl (--retry honours Retry-After).
+ * @todo None
  */
 
 #ifndef TSW_WEBSEED_SOURCE_H

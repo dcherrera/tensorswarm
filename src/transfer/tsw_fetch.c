@@ -266,8 +266,11 @@ static int start_workers(fetch_job *job, tsw_peer_source *peers, int peer_count,
     int count = 0;
     for (int i = 0; i < peer_count; i++)
         workers[count++] = (fetch_worker){ job, &peers[i], NULL, peers[i].endpoint };
-    for (int i = 0; i < job->request->web_count && count < 2 * FETCH_MAX_SOURCES; i++)
-        workers[count++] = (fetch_worker){ job, NULL, job->request->web_urls[i], job->request->web_urls[i] };
+    int streams = job->request->web_streams > 0 ? job->request->web_streams : TSW_FETCH_DEFAULT_WEB_STREAMS;
+    if (streams > TSW_FETCH_MAX_WEB_STREAMS) streams = TSW_FETCH_MAX_WEB_STREAMS;
+    for (int i = 0; i < job->request->web_count; i++)
+        for (int stream = 0; stream < streams && count < 3 * FETCH_MAX_SOURCES; stream++)
+            workers[count++] = (fetch_worker){ job, NULL, job->request->web_urls[i], job->request->web_urls[i] };
     int started = 0;
     for (int i = 0; i < count; i++) {
         pthread_mutex_lock(&job->lock);

@@ -10,6 +10,7 @@ rm -rf "$WORK"; mkdir -p "$WORK"; WORK=$(cd "$WORK" && pwd)
 BASE=$((40000 + $$ % 20000))
 SEED_PORT=$BASE
 FLIP_PORT=$((BASE + 1))
+SLOW_PORT=$((BASE + 2))
 failures=0
 checks=0
 pids=""
@@ -33,6 +34,7 @@ WEB="file://$SOURCE"
 
 "$TSWARM" seed "$SOURCE" --listen "$SEED_PORT" > "$WORK/seed.log" 2>&1 & pids="$pids $!"
 "$PROXY" "$FLIP_PORT" "$SEED_PORT" 300 > "$WORK/proxy.log" 2>&1 & pids="$pids $!"
+"$PROXY" "$SLOW_PORT" "$SEED_PORT" 0 4 > "$WORK/slow_proxy.log" 2>&1 & pids="$pids $!"
 sleep 2
 
 get() {   # get <name> <args...>: runs tswarm get, output to $WORK/<name>.out, log to $WORK/<name>.log
@@ -72,6 +74,25 @@ check "wrong root: peer refused" log_has wrong_root "describes a different file"
 
 "$TSWARM" get "$SHA" --size $((SIZE - 1)) -o "$WORK/wrong_size.out" --peer 127.0.0.1:$SEED_PORT > "$WORK/wrong_size.log" 2>&1
 check "wrong size: fails" [ ! -f "$WORK/wrong_size.out" ]
+
+# Kill -9 mid-download (pieces in flight through a slowed proxy), then resume from the `.part` state.
+pieces_done() { if [ -f "$1" ]; then tail -c +49 "$1" | od -An -tu1 | tr -s " " "\n" | grep -c "^1$"; else echo 0; fi; }
+"$TSWARM" get "$SHA" --size "$SIZE" -o "$WORK/killed.out" --root "$ROOT" --peer 127.0.0.1:$SLOW_PORT > "$WORK/killed_first.log" 2>&1 &
+killed_pid=$!
+waited=0
+while [ "$(pieces_done "$WORK/killed.out.part.state")" -lt 2 ] && [ $waited -lt 300 ]; do sleep 0.1; waited=$((waited + 1)); done
+[ "$killed_pid" -gt 0 ] && kill -9 "$killed_pid"
+wait "$killed_pid" 2>/dev/null
+killed_pieces=$(pieces_done "$WORK/killed.out.part.state")
+check "kill mid-download: no final file" [ ! -f "$WORK/killed.out" ]
+check "kill mid-download: some but not all pieces recorded" [ "$killed_pieces" -ge 2 -a "$killed_pieces" -lt 11 ]
+get killed --peer 127.0.0.1:$SEED_PORT --root "$ROOT"
+check "resume after kill: verified file" same_as_source "$WORK/killed.out"
+check "resume after kill: recorded pieces reused" log_has killed " $killed_pieces pieces reused"
+
+# Several parallel ranges per web seed.
+get web_streams --web "$WEB" --web-streams 6
+check "web seed, 6 streams: verified file" same_as_source "$WORK/web_streams.out"
 
 echo "test_fetch_local: $checks checks, $failures failures"
 [ "$failures" -eq 0 ]
