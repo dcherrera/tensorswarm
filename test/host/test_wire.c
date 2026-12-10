@@ -12,6 +12,7 @@
 
 #include "../../src/hash/tsw_hex.h"
 #include "../../src/wire/tsw_extended_handshake.h"
+#include "../../src/wire/tsw_get_message.h"
 #include "../../src/wire/tsw_wire_message.h"
 #include "tsw_test_check.h"
 
@@ -89,7 +90,7 @@ static void check_extended_handshake(void) {
     record.size = 1503300328;
     tsw_byte_buffer out;
     tsw_byte_buffer_init(&out);
-    TSW_CHECK(tsw_extended_handshake_encode(&record, 250, &out) == 0);
+    TSW_CHECK(tsw_extended_handshake_encode(&record, 250, NULL, 0, &out) == 0);
     tsw_extended_handshake decoded;
     TSW_CHECK(tsw_extended_handshake_decode(out.bytes, out.length, &decoded) == 0);
     TSW_CHECK(decoded.has_record && decoded.record.size == record.size && decoded.request_queue_depth == 250);
@@ -100,6 +101,56 @@ static void check_extended_handshake(void) {
     TSW_CHECK(tsw_extended_handshake_decode((const uint8_t *)stock, strlen(stock), &decoded) == 0 && !decoded.has_record);
     const char *short_root = "d3:tswd4:root2:ab6:sha2562:cd4:sizei5eee";
     TSW_CHECK(tsw_extended_handshake_decode((const uint8_t *)short_root, strlen(short_root), &decoded) == 0 && !decoded.has_record);
+}
+
+static void check_manifest_handshake(void) {
+    uint8_t ids[2][32];
+    memset(ids[0], 0x0a, 32);
+    memset(ids[1], 0x0b, 32);
+    tsw_byte_buffer out;
+    tsw_byte_buffer_init(&out);
+    TSW_CHECK(tsw_extended_handshake_encode(NULL, 0, (const uint8_t (*)[32])ids, 2, &out) == 0);
+    tsw_extended_handshake decoded;
+    TSW_CHECK(tsw_extended_handshake_decode(out.bytes, out.length, &decoded) == 0);
+    TSW_CHECK(!decoded.has_record && decoded.tsw_get_id == TSW_GET_LOCAL_EXTENSION_ID && decoded.manifest_count == 2);
+    TSW_CHECK(decoded.manifests[1][0] == 0x0b);
+    tsw_byte_buffer_free(&out);
+    const char *bad_id = "d1:md7:tsw_geti300eee";
+    TSW_CHECK(tsw_extended_handshake_decode((const uint8_t *)bad_id, strlen(bad_id), &decoded) == 0 && decoded.tsw_get_id == 0);
+}
+
+static void check_tsw_get(void) {
+    uint8_t manifest[40000];
+    memset(manifest, 0x5a, sizeof manifest);
+    tsw_get_message data = { .type = TSW_GET_DATA, .piece = 2, .total_size = sizeof manifest };
+    memset(data.id, 0x77, 32);
+    data.data = manifest + 2 * TSW_GET_PIECE_SIZE;
+    data.data_length = sizeof manifest - 2 * TSW_GET_PIECE_SIZE;
+    tsw_byte_buffer out;
+    tsw_byte_buffer_init(&out);
+    TSW_CHECK(tsw_get_encode(&data, &out) == 0);
+    tsw_get_message decoded;
+    TSW_CHECK(tsw_get_decode(out.bytes, out.length, &decoded) == 0 && decoded.type == TSW_GET_DATA && decoded.piece == 2);
+    TSW_CHECK(decoded.data_length == data.data_length && decoded.id[31] == 0x77 && decoded.total_size == sizeof manifest);
+    out.length = 0;
+    data.data_length -= 1;                                    /* last piece one byte short */
+    TSW_CHECK(tsw_get_encode(&data, &out) == 0 && tsw_get_decode(out.bytes, out.length, &decoded) != 0);
+    out.length = 0;
+    data.data = manifest;
+    data.data_length = TSW_GET_PIECE_SIZE;
+    data.piece = 3;                                           /* past the last piece */
+    TSW_CHECK(tsw_get_encode(&data, &out) == 0 && tsw_get_decode(out.bytes, out.length, &decoded) != 0);
+    out.length = 0;
+    data.piece = 0;
+    data.total_size = TSW_GET_MAX_TOTAL + 1;                  /* over 1 MiB */
+    TSW_CHECK(tsw_get_encode(&data, &out) == 0 && tsw_get_decode(out.bytes, out.length, &decoded) != 0);
+    out.length = 0;
+    tsw_get_message request = { .type = TSW_GET_REQUEST, .piece = 1 };
+    TSW_CHECK(tsw_get_encode(&request, &out) == 0 && tsw_get_decode(out.bytes, out.length, &decoded) == 0 &&
+              decoded.type == TSW_GET_REQUEST && decoded.piece == 1);
+    const char *bad_type = "d2:id32:01234567890123456789012345678901" "8:msg_typei3e5:piecei0ee";
+    TSW_CHECK(tsw_get_decode((const uint8_t *)bad_type, strlen(bad_type), &decoded) != 0);
+    tsw_byte_buffer_free(&out);
 }
 
 static void check_lookup_key(void) {
@@ -116,5 +167,7 @@ int main(void) {
     check_limits();
     check_extended_handshake();
     check_lookup_key();
+    check_manifest_handshake();
+    check_tsw_get();
     return TSW_TEST_REPORT("test_wire");
 }

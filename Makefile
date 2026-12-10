@@ -14,7 +14,8 @@ LIB_SOURCES := src/hash/tsw_sha256.c src/hash/tsw_hex.c src/hash/tsw_merkle.c \
                src/dht/tsw_dht_routing_table.c src/dht/tsw_dht_lookup.c src/dht/tsw_dht_peer_store.c src/dht/tsw_dht.c \
                src/dht/tsw_dht_state_file.c src/dht/tsw_dht_runner.c \
                src/json/tsw_json.c src/net/tsw_http_get.c src/manifest/tsw_file_type.c src/manifest/tsw_manifest.c \
-               src/manifest/tsw_link.c src/manifest/tsw_hf_listing.c
+               src/manifest/tsw_link.c src/manifest/tsw_hf_listing.c src/wire/tsw_get_message.c \
+               src/transfer/tsw_manifest_fetch.c
 LIB_OBJECTS := $(LIB_SOURCES:%.c=$(BUILD)/%.o)
 LIBRARY     := $(BUILD)/libtensorswarm.a
 CLI         := $(BUILD)/tswarm
@@ -29,7 +30,8 @@ $(BUILD)/%.o: %.c
 $(LIBRARY): $(LIB_OBJECTS)
 	ar rcs $@ $^
 
-$(CLI): $(BUILD)/src/cli/tswarm_main.o $(BUILD)/src/cli/tswarm_dht_commands.o $(BUILD)/src/cli/tswarm_manifest_commands.o $(LIBRARY)
+$(CLI): $(BUILD)/src/cli/tswarm_main.o $(BUILD)/src/cli/tswarm_dht_commands.o $(BUILD)/src/cli/tswarm_manifest_commands.o \
+          $(BUILD)/src/cli/tswarm_model_commands.o $(LIBRARY)
 	$(CC) $(CFLAGS) $^ -o $@
 
 $(BUILD)/test_%: $(BUILD)/test/host/test_%.o $(LIBRARY)
@@ -51,6 +53,7 @@ test: $(TESTS) $(CLI) $(BUILD)/tsw_test_flip_proxy $(BUILD)/tsw_test_impersonate
 	@sh test/host/test_fetch_local.sh $(CLI) $(BUILD)/tsw_test_flip_proxy $(BUILD)/test_fetch $(BUILD)/tsw_test_impersonate_proxy
 	@sh test/host/test_dht_local.sh $(CLI) $(BUILD)/test_dht_local
 	@sh test/host/test_manifest_cli.sh $(CLI) $(BUILD)/test_manifest_cli
+	@sh test/host/test_model_local.sh $(CLI) $(BUILD)/tsw_test_flip_proxy $(BUILD)/test_model_local
 
 clean:
 	rm -rf $(BUILD)
@@ -62,7 +65,7 @@ clean:
 FUZZ_FLAGS   := -std=c11 -g -O1 -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE -pthread \
                 -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
 FUZZ_TARGETS := $(BUILD)/fuzz_bencode $(BUILD)/fuzz_wire_message $(BUILD)/fuzz_dht $(BUILD)/fuzz_manifest \
-                $(BUILD)/fuzz_link $(BUILD)/fuzz_json
+                $(BUILD)/fuzz_link $(BUILD)/fuzz_json $(BUILD)/fuzz_tsw_get
 FUZZ_ITERATIONS ?= 200000
 
 $(BUILD)/fuzz_%: test/fuzz/fuzz_%.c test/fuzz/tsw_fuzz_driver.c $(LIB_SOURCES)

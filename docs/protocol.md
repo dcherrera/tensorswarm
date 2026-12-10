@@ -1,3 +1,4 @@
+| `K_man` | `SHA-256("tensorswarm-manifest-v1" ‖ manifest id)[0:20]` | every holder of the manifest (section 7) |
 <!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 # TensorSwarm protocol
 
@@ -43,6 +44,7 @@ form (first 20 bytes) is used in the handshake and the DHT. libtorrent produces 
 |---|---|---|
 | `K_file` | `SHA-256("tensorswarm-file-v1" ‖ sha256)[0:20]` | every TensorSwarm holder of the file |
 | `K_v2` | `infohash_v2[0:20]` | every holder (stock v2 clients find it too) |
+| `K_man` | `SHA-256("tensorswarm-manifest-v1" ‖ manifest id)[0:20]` | every holder of the manifest (section 7) |
 
 A seeder accepts a BEP 3 handshake under either key for a file it holds.
 
@@ -54,16 +56,17 @@ BEP 3 handshake (68 bytes): `\x13BitTorrent protocol`, 8 reserved bytes with the
 ### 4.1 Extended handshake (BEP 10, message 20, extended id 0)
 
 ```
-{ "m": {},
+{ "m": { "tsw_get": 1 },
   "reqq": <requests the sender accepts in flight>,
-  "tsw": { "root": <32 bytes>, "sha256": <32 bytes>, "size": <integer> },
+  "tsw": { "manifests": [ <32-byte id>, ... ],   ≤ 32, optional
+           "root": <32 bytes>, "sha256": <32 bytes>, "size": <integer> },   absent on a manifest connection
   "v": "TensorSwarm 0.1" }
 ```
 
 `tsw` carries the sender's record for the file, so a peer found by `sha256` alone tells its root (a **claimed** root,
 spec §6.2). A peer whose record names a different sha256 or size is dropped. Stock clients ignore `tsw` (BEP 10:
-unknown keys are ignored). Later phases add `ingot` (records of `.ingot` forms) and `manifests` (ids), and the
-`tsw_get` message.
+unknown keys are ignored). `manifests` lists manifests the sender serves; `m.tsw_get` is the id the sender wants
+`tsw_get` messages sent to it under (1..255). Later phases add `ingot` (records of `.ingot` forms).
 
 ### 4.2 Messages used
 
@@ -81,6 +84,22 @@ Hash messages (BEP 52) carry a 48-byte header: `pieces root` (32), then big-endi
 `length`, `proof layers`; `hashes` appends `length` hashes and the proof hashes. The piece layer of a 4 MiB-piece file
 is base layer 8 (16 KiB × 2⁸).
 
+### 4.3 Connections and `tsw_get`
+
+The 20-byte key of the BEP 3 handshake names what the connection is for: `K_file` or `K_v2` of a held file (record,
+full bitfield, blocks, hashes), or `K_man` of a held manifest (manifest connection: no record, no bitfield; needs the
+extension bit). On any connection a peer that sent its extended handshake may fetch held manifests:
+
+```
+request  { "id": <manifest id>, "msg_type": 0, "piece": n }
+data     { "data": <bytes>, "id": ..., "msg_type": 1, "piece": n, "total_size": N }
+reject   { "id": ..., "msg_type": 2, "piece": n }
+```
+Sent as extended messages under the receiver's `m.tsw_get` id. Pieces are 16 KiB; `0 < total_size ≤ 1 MiB`, every
+piece but the last is exactly 16 KiB, the last holds the rest; `total_size` must not change between pieces. The
+downloader keeps the bytes only if their SHA-256 is the id, then parses the manifest (section 7); a peer that sends
+other bytes is dropped.
+
 ## 5. Verification
 
 1. The piece layer (from `hashes`) must hash to the root (zero-padded to a power of two) before any piece is used.
@@ -97,6 +116,7 @@ TensorSwarm uses the existing Mainline DHT (BEP 5, IPv6 per BEP 32): ordinary 20
 
 ### 6.1 Keys and announces
 
+- A holder also announces each manifest it serves under `K_man` (section 7).
 - A holder announces each file under `K_file` and `K_v2` (section 3) with its TCP port (`implied_port` 0), on IPv4
   and IPv6, and again every 30 minutes (BEP 5 sets no peer lifetime; 30 minutes is libtorrent's practice).
 - A downloader looks up `K_file`, and `K_v2` when it knows the root. It runs **read-only** (BEP 43: `ro=1`, answers
@@ -195,3 +215,18 @@ magnet:?xt=urn:btmh:1220<infohash_v2 hex>[&xl=<size>][&ws=<web seed>][&x.pe=<hos
 Values are percent-decoded and must decode to printable, non-space bytes; web seeds must be `https://`; `s` and `r`
 appear at most once; at most 16 web seeds and 16 peers; links are at most 16 KiB. Unknown parameters are ignored
 (magnet `dn`, `tr`).
+
+## 9. Downloading a model
+
+1. Manifest: from `--manifest-file` (its id must equal the link's, if one is given) or from peers (link `p=`,
+   `--peer`, holders of `K_man` on the DHT) by `tsw_get`.
+2. Its name, licence and source are shown before any file is fetched; a manifest without a licence never parses.
+3. Each file is written under the output directory: parent directories are opened one component at a time with
+   `O_NOFOLLOW` (created when missing); a symlink or non-directory on the way, or an existing non-regular file at the
+   path, refuses that file. `.part` files are opened with `O_NOFOLLOW`; the verified file is renamed into place.
+4. Sources per file: the manifest's peers, holders of `K_file` on the DHT, the file's `web` list, and the Hugging Face
+   resolve URL built from `source`. Roots in the manifest are anchored.
+5. A file already in place with the manifest's size and sha256 is kept. Empty files are created, not fetched.
+
+A magnet link names only `infohash_v2`; it needs `xl` (the size). The first peer whose `tsw` record hashes to that
+infohash anchors sha256, size and root (the info dict commits to all three).

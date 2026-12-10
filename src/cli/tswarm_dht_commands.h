@@ -43,8 +43,33 @@ int tswarm_dht_state_file(tswarm_dht_options *options, const char *name, char *p
 int tswarm_dht_find_peers(tswarm_dht_options *options, const tsw_file_record *record, int have_root,
                           char (*endpoints)[128], int count, int max);
 
-/** Starts a full DHT node on `port` that announces the file under K_file and K_v2 every 30 minutes. @return 0, or -1. */
-int tswarm_dht_start_announcer(tswarm_dht_options *options, const tsw_file_record *record, uint16_t port);
+/** A read-only DHT node kept open for many lookups (one model's files). */
+typedef struct tswarm_dht_session tswarm_dht_session;
+
+/** Starts the node and waits for a routing table. @return the session, or NULL (DHT unavailable). */
+tswarm_dht_session *tswarm_dht_session_open(tswarm_dht_options *options);
+
+/** Looks up one 20-byte key; appends new "host:port" holders up to max. @return endpoints now held. */
+int tswarm_dht_session_find(tswarm_dht_session *session, const uint8_t key[20], const char *label, char (*endpoints)[128],
+                            int count, int max);
+
+/** Prints the traffic, saves `dht.dat`, stops. NULL is a no-op. */
+void tswarm_dht_session_close(tswarm_dht_session *session);
+
+#define TSWARM_DHT_MAX_ANNOUNCE (2 * 4096 + 64)
+
+/** Keys a seeder announces: K_file + K_v2 per file, K_man per manifest. */
+typedef struct {
+    uint8_t keys[TSWARM_DHT_MAX_ANNOUNCE][20];
+    char    labels[TSWARM_DHT_MAX_ANNOUNCE][8];
+    int     count;
+} tswarm_dht_announce_list;
+
+/** Adds K_file and K_v2 of a record (ignored when the list is full). */
+void tswarm_dht_add_file_keys(tswarm_dht_announce_list *list, const tsw_file_record *record);
+
+/** Starts a full DHT node on `port` that announces every key of the list every 30 minutes. @return 0, or -1. */
+int tswarm_dht_start_announcer(tswarm_dht_options *options, const tswarm_dht_announce_list *list, uint16_t port);
 
 /** `tswarm dht lookup <sha256> [--size N --root HEX]` and `tswarm dht node --listen PORT`. */
 int tswarm_dht_command(int argc, char **argv);
