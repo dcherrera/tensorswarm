@@ -1,16 +1,19 @@
 #!/bin/sh
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # test_fetch_local.sh — end-to-end fetch on one machine: a real seeder, a byte-flipping proxy and a file:// web seed.
-# Usage: test/host/test_fetch_local.sh <tswarm> <tsw_test_flip_proxy> <work-dir>
+# Usage: test/host/test_fetch_local.sh <tswarm> <tsw_test_flip_proxy> <work-dir> <tsw_test_impersonate_proxy>
 set -u
 TSWARM=$1
 PROXY=$2
 WORK=$3
+IMPERSONATE=$4
 rm -rf "$WORK"; mkdir -p "$WORK"; WORK=$(cd "$WORK" && pwd)
 BASE=$((40000 + $$ % 20000))
 SEED_PORT=$BASE
 FLIP_PORT=$((BASE + 1))
 SLOW_PORT=$((BASE + 2))
+IMPOSTOR_SEED_PORT=$((BASE + 3))
+IMPOSTOR_PORT=$((BASE + 4))
 failures=0
 checks=0
 pids=""
@@ -32,14 +35,15 @@ ROOT=$("$TSWARM" record "$SOURCE" | sed -n 's/^root //p')
 OTHER_ROOT=$(head -c 5000000 /dev/urandom > "$WORK/other.bin"; "$TSWARM" record "$WORK/other.bin" | sed -n 's/^root //p')
 WEB="file://$SOURCE"
 
-"$TSWARM" seed "$SOURCE" --listen "$SEED_PORT" > "$WORK/seed.log" 2>&1 & pids="$pids $!"
+"$TSWARM" seed "$SOURCE" --listen "$SEED_PORT" --no-dht > "$WORK/seed.log" 2>&1 & pids="$pids $!"
 "$PROXY" "$FLIP_PORT" "$SEED_PORT" 300 > "$WORK/proxy.log" 2>&1 & pids="$pids $!"
 "$PROXY" "$SLOW_PORT" "$SEED_PORT" 0 4 > "$WORK/slow_proxy.log" 2>&1 & pids="$pids $!"
 sleep 2
 
 get() {   # get <name> <args...>: runs tswarm get, output to $WORK/<name>.out, log to $WORK/<name>.log
     name=$1; shift
-    "$TSWARM" get "$SHA" --size "$SIZE" -o "$WORK/$name.out" --web-protocols =file "$@" > "$WORK/$name.log" 2>&1
+    "$TSWARM" get "$SHA" --size "$SIZE" -o "$WORK/$name.out" --web-protocols =file --no-dht --state-dir "$WORK/state" "$@" \
+        > "$WORK/$name.log" 2>&1
 }
 same_as_source() { [ -f "$1" ] && [ "$(shasum -a 256 "$1" | cut -d' ' -f1)" = "$SHA" ]; }
 log_has() { grep -q "$2" "$WORK/$1.log"; }
@@ -72,12 +76,14 @@ get wrong_root --peer 127.0.0.1:$SEED_PORT --root "$OTHER_ROOT"
 check "wrong root: fails" [ ! -f "$WORK/wrong_root.out" ]
 check "wrong root: peer refused" log_has wrong_root "describes a different file"
 
-"$TSWARM" get "$SHA" --size $((SIZE - 1)) -o "$WORK/wrong_size.out" --peer 127.0.0.1:$SEED_PORT > "$WORK/wrong_size.log" 2>&1
+"$TSWARM" get "$SHA" --size $((SIZE - 1)) -o "$WORK/wrong_size.out" --peer 127.0.0.1:$SEED_PORT --no-dht \
+    --state-dir "$WORK/state" > "$WORK/wrong_size.log" 2>&1
 check "wrong size: fails" [ ! -f "$WORK/wrong_size.out" ]
 
 # Kill -9 mid-download (pieces in flight through a slowed proxy), then resume from the `.part` state.
 pieces_done() { if [ -f "$1" ]; then tail -c +49 "$1" | od -An -tu1 | tr -s " " "\n" | grep -c "^1$"; else echo 0; fi; }
-"$TSWARM" get "$SHA" --size "$SIZE" -o "$WORK/killed.out" --root "$ROOT" --peer 127.0.0.1:$SLOW_PORT > "$WORK/killed_first.log" 2>&1 &
+"$TSWARM" get "$SHA" --size "$SIZE" -o "$WORK/killed.out" --root "$ROOT" --peer 127.0.0.1:$SLOW_PORT --no-dht \
+    --state-dir "$WORK/state" > "$WORK/killed_first.log" 2>&1 &
 killed_pid=$!
 waited=0
 while [ "$(pieces_done "$WORK/killed.out.part.state")" -lt 2 ] && [ $waited -lt 300 ]; do sleep 0.1; waited=$((waited + 1)); done
@@ -93,6 +99,23 @@ check "resume after kill: recorded pieces reused" log_has killed " $killed_piece
 # Several parallel ranges per web seed.
 get web_streams --web "$WEB" --web-streams 6
 check "web seed, 6 streams: verified file" same_as_source "$WORK/web_streams.out"
+
+# A peer that claims the root of other bytes (same size) is refused by the web-seed spot check; the download goes on
+# from the web seed, the root is blacklisted and refused next time without a spot check (spec §6.2).
+head -c "$SIZE" /dev/urandom > "$WORK/impostor.bin"
+IMPOSTOR_SHA=$(shasum -a 256 "$WORK/impostor.bin" | cut -d' ' -f1)
+IMPOSTOR_ROOT=$("$TSWARM" record "$WORK/impostor.bin" | sed -n 's/^root //p')
+"$TSWARM" seed "$WORK/impostor.bin" --listen "$IMPOSTOR_SEED_PORT" --no-dht > "$WORK/impostor_seed.log" 2>&1 & pids="$pids $!"
+"$IMPERSONATE" "$IMPOSTOR_PORT" "$IMPOSTOR_SEED_PORT" "$IMPOSTOR_SHA" "$SHA" > "$WORK/impersonate.log" 2>&1 & pids="$pids $!"
+sleep 2
+get impostor --peer 127.0.0.1:$IMPOSTOR_PORT --web "$WEB"
+check "false claimed root: spot check refuses it" log_has impostor "does not match the web seed (spot check)"
+check "false claimed root: verified from the web seed" same_as_source "$WORK/impostor.out"
+check "false claimed root: no bytes from the peer" [ "$(bytes_from impostor 1)" -eq 0 ]
+check "false claimed root: blacklisted" grep -q "$IMPOSTOR_ROOT" "$WORK/state/bad_roots"
+get impostor_again --peer 127.0.0.1:$IMPOSTOR_PORT --web "$WEB"
+check "blacklisted root: peer refused without a spot check" sh -c "! grep -q 'spot check' '$WORK/impostor_again.log'"
+check "blacklisted root: verified from the web seed" same_as_source "$WORK/impostor_again.out"
 
 echo "test_fetch_local: $checks checks, $failures failures"
 [ "$failures" -eq 0 ]

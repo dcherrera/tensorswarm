@@ -92,4 +92,56 @@ Web seeds (HTTP Range) go through the same checks.
 
 ## 6. DHT
 
-Mainline DHT (BEP 5). Filled in by Phase 2.
+TensorSwarm uses the existing Mainline DHT (BEP 5, IPv6 per BEP 32): ordinary 20-byte keys, ordinary `get_peers` /
+`announce_peer`. No BEP 44 items.
+
+### 6.1 Keys and announces
+
+- A holder announces each file under `K_file` and `K_v2` (section 3) with its TCP port (`implied_port` 0), on IPv4
+  and IPv6, and again every 30 minutes (BEP 5 sets no peer lifetime; 30 minutes is libtorrent's practice).
+- A downloader looks up `K_file`, and `K_v2` when it knows the root. It runs **read-only** (BEP 43: `ro=1`, answers
+  no queries, is not added to routing tables).
+- Budget: one lookup per key per 30 minutes, i.e. 2 per file. Measured on the public DHT (2026-12-10): a lookup takes
+  7–12 s and about 100 queries, ~20 KB sent and ~30 KB received per key.
+
+### 6.2 Messages and limits
+
+- Queries sent: `ping`, `find_node`, `get_peers`, `announce_peer`; client version `v` = `TS\x00\x01`.
+- Packets over 1500 bytes are dropped unread; we never send more than 1024 (BEP 32). Keys may arrive in any order
+  (other clients); duplicate keys, a transaction id over 16 bytes, a token over 64 bytes or a node id other than 20
+  bytes reject the packet. `nodes` / `nodes6` not a multiple of 26 / 38 bytes are ignored.
+- Every response we send carries `ip` (BEP 42: the requester's address as we see it).
+- Tokens: first 8 bytes of SHA-256(secret ‖ requester IP); the secret rotates every 5 minutes and the previous one
+  is still accepted.
+- Stored for others: 256 keys × 32 peers, 30-minute expiry. At most 200 responses per second; unknown nodes that
+  query us are pinged (at most 10 per second) before they enter the routing table.
+
+### 6.3 Lookups and hardening
+
+- Iterative lookup: 8 queries in flight, 2 s timeout, at most 96 queries per family, at most 64 candidates.
+- At most 2 candidates from one /24 (IPv4) or /48 (IPv6) network.
+- BEP 42 enforcement: only nodes whose id matches their IP (CRC32C rule; local addresses exempt) count toward the end
+  condition (the 8 closest that answered) and receive announces. Nodes that fail the check may hold at most 16
+  candidate slots and give at most 8 peers per reply; at most half the peer list (200) comes from them, and peers
+  vouched for by checked nodes are tried first.
+- A lookup starts from the 8 closest table nodes plus one node from each of 8 other buckets.
+- Our id follows BEP 42 once 3 nodes in different /24s agree on our external IPv4 address.
+- Routing table: 8 nodes per shared-prefix length, one node per public IP, an id never moves to a new address, a
+  checked node replaces an unchecked one in a full bucket.
+
+### 6.4 Bootstrap
+
+In order: nodes saved in `dht.dat`; nodes the user gives (`--dht-node`); the public routers `router.bittorrent.com:6881`,
+`router.utorrent.com:6881`, `dht.transmissionbt.com:6881`, `dht.libtorrent.org:25401`, `dht.aelitis.com:6881`
+(contacted for nodes, never stored, BEP 5). Any one live node is enough.
+
+`dht.dat` (state directory, default `~/.tensorswarm/`, mode 0600): canonical bencode
+`{"id": <20 bytes>, "nodes": <26-byte entries>, "nodes6": <38-byte entries>, "v": 1}`, at most 200 nodes per family.
+
+### 6.5 Claimed roots
+
+A peer found by `K_file` tells its root in the extended handshake. When peers claim different roots, the one held by
+the most distinct networks is tried first. With a web seed, one piece is fetched from it and checked against the
+claimed tree before any peer data is used; on a mismatch the peers are dropped and the download continues from web
+seeds. A root that fails the spot check or the final sha256 is written to `bad_roots` in the state directory and never
+used again.

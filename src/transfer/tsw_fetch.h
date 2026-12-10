@@ -7,7 +7,7 @@
  *        runs during the download, a bad source dropped at its first bad piece, resume from `<out>.part`, and the
  *        publisher's sha256 checked before the file is renamed into place.
  *
- * @status Phase 1: peers given by address (no DHT yet).
+ * @status Phase 2: peers by address or found through the DHT (the caller passes them as endpoints).
  * @issues With no root and no peer (web seeds only) pieces are not checked one by one; only the final sha256.
  * @todo None
  */
@@ -32,6 +32,7 @@ typedef struct {
     int          web_count;
     const char  *web_protocols;       /* curl --proto, default "=https" */
     int          web_streams;         /* parallel ranges per web seed (0: TSW_FETCH_DEFAULT_WEB_STREAMS) */
+    const char  *bad_roots_path;      /* claimed roots that failed a check (spec §6.2); NULL: not kept */
 } tsw_fetch_request;
 
 typedef struct {

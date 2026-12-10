@@ -1,0 +1,242 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 David (Corey) Herrera */
+/**
+ * @file tswarm_dht_commands.c
+ * @brief Implementation of the CLI's DHT options, discovery, announcer and `dht` commands.
+ *
+ * @status None
+ * @issues None
+ * @todo None
+ */
+
+#include "tswarm_dht_commands.h"
+#include "../dht/tsw_dht_runner.h"
+#include "../hash/tsw_hex.h"
+
+#include <errno.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+
+#define DHT_READY_NODES        16
+#define DHT_READY_TIMEOUT_MS   10000
+#define DHT_LOOKUP_TIMEOUT_MS  45000
+#define DHT_REANNOUNCE_SECONDS (30 * 60)    /* libtorrent practice; BEP 5 sets no peer TTL (spec §5) */
+#define DHT_MAX_FOUND          (2 * TSW_DHT_LOOKUP_MAX_PEERS)
+
+void tswarm_dht_options_init(tswarm_dht_options *options) {
+    memset(options, 0, sizeof *options);
+    options->enabled = 1;
+    options->use_public_routers = 1;
+}
+
+int tswarm_dht_parse_option(int argc, char **argv, int *index, tswarm_dht_options *options) {
+    const char *option = argv[*index];
+    if (strcmp(option, "--no-dht") == 0) options->enabled = 0;
+    else if (strcmp(option, "--no-public-bootstrap") == 0) options->use_public_routers = 0;
+    else if (strcmp(option, "--dht-node") == 0 || strcmp(option, "--state-dir") == 0) {
+        if (*index + 1 >= argc) return -1;
+        const char *value = argv[++*index];
+        if (option[2] == 's') options->state_dir = value;
+        else if (options->node_count < TSWARM_DHT_MAX_NODES) options->nodes[options->node_count++] = value;
+        else return -1;
+    } else {
+        return 0;
+    }
+    return 1;
+}
+
+int tswarm_dht_state_file(tswarm_dht_options *options, const char *name, char *path, size_t capacity) {
+    if (!options->state_dir) {
+        const char *home = getenv("HOME");
+        if (!home) return -1;
+        snprintf(options->state_dir_buffer, sizeof options->state_dir_buffer, "%s/.tensorswarm", home);
+        options->state_dir = options->state_dir_buffer;
+    }
+    if (mkdir(options->state_dir, 0700) != 0 && errno != EEXIST) {
+        fprintf(stderr, "tswarm: cannot create %s\n", options->state_dir);
+        return -1;
+    }
+    return snprintf(path, capacity, "%s/%s", options->state_dir, name) < (int)capacity ? 0 : -1;
+}
+
+static tsw_dht_runner *open_runner(tswarm_dht_options *options, uint16_t port, int read_only) {
+    char state_path[4096];
+    tsw_dht_runner_config config = { .port = port, .read_only = read_only, .enforce_bep42 = 1,
+                                     .bootstrap_endpoints = options->nodes, .bootstrap_count = options->node_count,
+                                     .use_public_routers = options->use_public_routers };
+    if (tswarm_dht_state_file(options, "dht.dat", state_path, sizeof state_path) == 0) config.state_path = state_path;
+    return tsw_dht_runner_start(&config);
+}
+
+/* Appends found peers not already listed. @return new count. */
+static int append_endpoints(const tsw_dht_found_peer *found, int found_count, char (*endpoints)[128], int count, int max) {
+    for (int i = 0; i < found_count && count < max; i++) {
+        char text[128];
+        tsw_dht_address_format(&found[i].address, text, sizeof text);
+        int duplicate = 0;
+        for (int e = 0; e < count && !duplicate; e++) duplicate = strcmp(endpoints[e], text) == 0;
+        if (!duplicate) snprintf(endpoints[count++], 128, "%s", text);
+    }
+    return count;
+}
+
+static void print_lookup(const char *what, int peers, const tsw_dht_lookup_summary *summary) {
+    printf("dht: %s: %d peers, %d queries, %d responses (%d from BEP 42 ids), %lld ms\n", what, peers, summary->queries,
+           summary->responses, summary->checked_responses, (long long)summary->elapsed_ms);
+}
+
+int tswarm_dht_find_peers(tswarm_dht_options *options, const tsw_file_record *record, int have_root,
+                          char (*endpoints)[128], int count, int max) {
+    tsw_dht_runner *runner = open_runner(options, 0, 1);
+    if (!runner) return count;
+    int nodes = tsw_dht_runner_wait_ready(runner, DHT_READY_NODES, DHT_READY_TIMEOUT_MS);
+    printf("dht: %d nodes in the routing table\n", nodes);
+    tsw_dht_found_peer *found = malloc(DHT_MAX_FOUND * sizeof *found);
+    uint8_t keys[2][32];
+    tsw_file_record_lookup_key(record->sha256, keys[0]);
+    if (have_root) tsw_file_record_infohash_v2(record, keys[1]);
+    for (int k = 0; found && k < (have_root ? 2 : 1); k++) {
+        tsw_dht_lookup_summary summary;
+        int got = tsw_dht_runner_lookup(runner, keys[k], 0, found, DHT_MAX_FOUND, DHT_LOOKUP_TIMEOUT_MS, &summary);
+        print_lookup(k == 0 ? "K_file" : "K_v2", got, &summary);
+        count = append_endpoints(found, got, endpoints, count, max);
+    }
+    tsw_dht_stats stats;
+    tsw_dht_runner_stats(runner, &stats);
+    printf("dht: traffic %llu packets / %llu bytes out, %llu packets / %llu bytes in\n", (unsigned long long)stats.packets_out,
+           (unsigned long long)stats.bytes_out, (unsigned long long)stats.packets_in, (unsigned long long)stats.bytes_in);
+    fflush(stdout);
+    free(found);
+    tsw_dht_runner_stop(runner);
+    return count;
+}
+
+typedef struct {
+    tsw_dht_runner *runner;
+    tsw_file_record record;
+    uint16_t        port;
+} announcer;
+
+static void *announcer_thread(void *argument) {
+    announcer *state = argument;
+    tsw_dht_found_peer *found = malloc(DHT_MAX_FOUND * sizeof *found);
+    uint8_t keys[2][32];
+    tsw_file_record_lookup_key(state->record.sha256, keys[0]);
+    tsw_file_record_infohash_v2(&state->record, keys[1]);
+    if (!found) return NULL;
+    tsw_dht_runner_wait_ready(state->runner, DHT_READY_NODES, DHT_READY_TIMEOUT_MS);
+    for (;;) {
+        for (int k = 0; k < 2; k++) {
+            tsw_dht_lookup_summary summary;
+            int got = tsw_dht_runner_lookup(state->runner, keys[k], state->port, found, DHT_MAX_FOUND, DHT_LOOKUP_TIMEOUT_MS, &summary);
+            printf("dht: announced %s to %d nodes (%d queries, %d other holders, %lld ms)\n", k == 0 ? "K_file" : "K_v2",
+                   summary.announces, summary.queries, got, (long long)summary.elapsed_ms);
+            fflush(stdout);
+        }
+        struct timespec pause = { DHT_REANNOUNCE_SECONDS, 0 };
+        nanosleep(&pause, NULL);
+    }
+}
+
+int tswarm_dht_start_announcer(tswarm_dht_options *options, const tsw_file_record *record, uint16_t port) {
+    announcer *state = malloc(sizeof *state);
+    if (!state) return -1;
+    state->runner = open_runner(options, port, 0);
+    state->record = *record;
+    state->port = port;
+    pthread_t thread;
+    if (!state->runner || pthread_create(&thread, NULL, announcer_thread, state) != 0) {
+        if (state->runner) tsw_dht_runner_stop(state->runner);
+        free(state);
+        return -1;
+    }
+    pthread_detach(thread);   /* runs for the life of `tswarm seed` */
+    return 0;
+}
+
+/* `--key HEX`: a raw 20-byte DHT key (any torrent's v1 infohash), for measuring the DHT itself. */
+static int run_raw_lookup(const char *key_text, tswarm_dht_options *options) {
+    uint8_t key[TSW_DHT_ID_SIZE];
+    if (tsw_hex_decode(key_text, key, sizeof key) != 0) return -1;
+    tsw_dht_runner *runner = open_runner(options, 0, 1);
+    tsw_dht_found_peer *found = malloc(DHT_MAX_FOUND * sizeof *found);
+    if (runner && found) {
+        printf("dht: %d nodes in the routing table\n", tsw_dht_runner_wait_ready(runner, DHT_READY_NODES, DHT_READY_TIMEOUT_MS));
+        tsw_dht_lookup_summary summary;
+        int got = tsw_dht_runner_lookup(runner, key, 0, found, DHT_MAX_FOUND, DHT_LOOKUP_TIMEOUT_MS, &summary);
+        print_lookup("key", got, &summary);
+    }
+    free(found);
+    if (runner) tsw_dht_runner_stop(runner);
+    return runner ? 0 : 1;
+}
+
+static int run_lookup(int argc, char **argv, tswarm_dht_options *options) {
+    if (argc >= 5 && strcmp(argv[3], "--key") == 0) {
+        for (int i = 5; i < argc; i++)
+            if (tswarm_dht_parse_option(argc, argv, &i, options) != 1) return -1;
+        return run_raw_lookup(argv[4], options);
+    }
+    tsw_file_record record;
+    memset(&record, 0, sizeof record);
+    int have_root = 0;
+    if (argc < 4 || tsw_hex_decode(argv[3], record.sha256, 32) != 0) return -1;
+    for (int i = 4; i < argc; i++) {
+        int dht_option = tswarm_dht_parse_option(argc, argv, &i, options);
+        if (dht_option < 0) return -1;
+        if (dht_option == 1) continue;
+        if (i + 1 >= argc) return -1;
+        if (strcmp(argv[i], "--size") == 0) record.size = strtoull(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--root") == 0 && tsw_hex_decode(argv[++i], record.pieces_root, 32) == 0) have_root = 1;
+        else return -1;
+    }
+    if (have_root && record.size == 0) return -1;
+    char (*endpoints)[128] = malloc(DHT_MAX_FOUND * sizeof *endpoints);
+    if (!endpoints) return 1;
+    int count = tswarm_dht_find_peers(options, &record, have_root, endpoints, 0, DHT_MAX_FOUND);
+    for (int i = 0; i < count; i++) printf("peer %s\n", endpoints[i]);
+    free(endpoints);
+    return 0;
+}
+
+static int run_node(int argc, char **argv, tswarm_dht_options *options) {
+    long port = 0;
+    for (int i = 3; i < argc; i++) {
+        int dht_option = tswarm_dht_parse_option(argc, argv, &i, options);
+        if (dht_option < 0) return -1;
+        if (dht_option == 1) continue;
+        if (strcmp(argv[i], "--listen") == 0 && i + 1 < argc) port = strtol(argv[++i], NULL, 10);
+        else return -1;
+    }
+    if (port <= 0 || port > 65535) return -1;
+    tsw_dht_runner *runner = open_runner(options, (uint16_t)port, 0);
+    if (!runner) return 1;
+    printf("dht node on UDP port %ld\n", port);
+    fflush(stdout);
+    for (;;) {
+        struct timespec pause = { 60, 0 };
+        nanosleep(&pause, NULL);
+        tsw_dht_stats stats;
+        tsw_dht_runner_stats(runner, &stats);
+        printf("dht: %d + %d nodes, %llu queries answered\n", stats.nodes_v4, stats.nodes_v6, (unsigned long long)stats.queries_answered);
+        fflush(stdout);
+    }
+}
+
+int tswarm_dht_command(int argc, char **argv) {
+    tswarm_dht_options options;
+    tswarm_dht_options_init(&options);
+    int result = -1;
+    if (argc >= 3 && strcmp(argv[2], "lookup") == 0) result = run_lookup(argc, argv, &options);
+    else if (argc >= 3 && strcmp(argv[2], "node") == 0) result = run_node(argc, argv, &options);
+    if (result < 0)
+        fprintf(stderr, "usage: tswarm dht lookup <sha256> [--size N --root HEX] [DHT options]\n"
+                        "       tswarm dht lookup --key HEX40 [DHT options]\n"
+                        "       tswarm dht node --listen PORT [DHT options]\n"
+                        "DHT options: --dht-node HOST:PORT... --no-public-bootstrap --state-dir DIR\n");
+    return result < 0 ? 2 : result;
+}

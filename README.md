@@ -5,7 +5,7 @@ publisher already posts (for example the LFS sha256 on Hugging Face), so every d
 publisher's own hash. Pieces are verified as they arrive with BitTorrent v2 (BEP 52) Merkle roots; peers are found
 through the existing BitTorrent Mainline DHT; publishers can host files over HTTP as web seeds.
 
-Status: early development (Phase 1: single-file fetch from peers and web seeds). Not ready for use.
+Status: early development (Phase 2: peers found through the Mainline DHT from the sha256 alone). Not ready for use.
 
 ## Build
 
@@ -21,6 +21,10 @@ C11, no dependencies beyond libc and the curl command. Runs on x86-64-v2 (no AVX
     tswarm seed <file> --listen 6881           # serve a file to peers
     tswarm get <sha256> --size N -o PATH \
         [--root HEX] [--peer HOST:PORT]... [--web URL]... [--web-streams N]
+    tswarm dht lookup <sha256>                 # holders on the DHT, with lookup time and traffic
+
+`get` looks the file up on the DHT and `seed` announces it there (every 30 minutes) unless `--no-dht` is given;
+state (`dht.dat`, `bad_roots`) lives in `~/.tensorswarm/` (`--state-dir`).
 
 Every piece is checked against the file's Merkle root before it is written, and the whole file against the
 publisher's sha256 before it is moved into place.
