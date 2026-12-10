@@ -145,3 +145,53 @@ the most distinct networks is tried first. With a web seed, one piece is fetched
 claimed tree before any peer data is used; on a mismatch the peers are dropped and the download continues from web
 seeds. A root that fails the spot check or the final sha256 is written to `bad_roots` in the state directory and never
 used again.
+
+## 7. Manifest (a model = a set of files)
+
+Canonical bencode, at most 1 MiB. **Manifest id** = SHA-256 of its bytes; `K_man(id) = SHA-256("tensorswarm-manifest-v1"
+‖ id)[0:20]`. A manifest is accepted only if re-encoding it gives the same bytes, so unknown fields, unsorted keys or
+files, and empty optional fields are all refused: one id names exactly one meaning. A new field is a new version.
+
+```
+{ "alg": { "hash": "sha256", "tree": "bep52" },
+  "files": [ { "ingot": {...},          optional, see below
+               "path": "model.safetensors",
+               "role": "weights" | "config" | "tokenizer" | "licence" | "other",
+               "root": 32 bytes,          optional (absent: learned from peers, claimed level)
+               "sha256": 32 bytes,
+               "size": N,                  0 allowed (empty file: sha256 of no bytes, no root)
+               "web": [ "https://...", ... ] }   optional, ≤ 8
+           , ... ],                          1..4096, sorted by path (byte order)
+  "licence": { "file": "LICENSE", "spdx": "Apache-2.0" },   spdx required; file optional, a role-licence entry
+  "name": "Qwen/Qwen3-0.6B",                 optional, printable ASCII
+  "prev": 32 bytes,                          optional: id of the previous revision
+  "source": { "hf_repo": "org/name", "revision": "<40 lowercase hex>" },   optional
+  "tensorswarm": 1 }
+```
+
+Ingot form: `{ "base_sha256": 32 bytes (optional, delta), "format": 1..255, "root": 32 bytes, "sha256": 32 bytes,
+"size": N > 0, "web": [...] }` — the record of the `.ingot` bytes; it decodes to the file above.
+
+Rules:
+- **Paths:** 1..255 bytes of `[A-Za-z0-9._-/]`; no leading or trailing `/`; no empty, `.` or `..` component; no
+  component starting with `-`. No two paths may differ only in case, and no path may be both a file and a directory.
+- **File types (allow-list):** `.safetensors`, `.gguf`, `.ingot`, `.json`, `.txt`, `.model`, `.tiktoken`, `.jinja`,
+  `.md`, and `LICENSE` / `LICENCE` / `COPYING` / `NOTICE` / `README` with no extension or one of those. Pickle (`.bin`,
+  `.pt`, `.pth`, `.pkl`, `.ckpt`), code and every other type are refused.
+- **Sizes:** a file of at most 16 KiB has root = sha256; files above 2^48 bytes are refused.
+- **Web seeds:** `https://` only, printable, ≤ 2048 bytes. With `source`, web seeds are also built as
+  `https://huggingface.co/<hf_repo>/resolve/<revision>/<path>` and need not be listed.
+- **Licence:** required. `tswarm manifest from-hf` maps Hugging Face licence ids to SPDX (`apache-2.0` →
+  `Apache-2.0`), else `LicenseRef-hf-<id>`; it refuses gated and private repos and repos that name no licence.
+
+## 8. Links
+
+```
+tswarm:f/<sha256 hex>?s=<size>[&r=<root hex>][&w=<web seed>]...[&p=<host:port>]...
+tswarm:m/<manifest id hex>[?s=<size>][&p=<host:port>]...
+tswarm:k/<publisher key set id hex>/<name>            (resolved in Phase 5)
+magnet:?xt=urn:btmh:1220<infohash_v2 hex>[&xl=<size>][&ws=<web seed>][&x.pe=<host:port>]
+```
+Values are percent-decoded and must decode to printable, non-space bytes; web seeds must be `https://`; `s` and `r`
+appear at most once; at most 16 web seeds and 16 peers; links are at most 16 KiB. Unknown parameters are ignored
+(magnet `dn`, `tr`).

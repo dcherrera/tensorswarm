@@ -4,7 +4,7 @@
  * @file tswarm_main.c
  * @brief The `tswarm` command line: `record`, `seed`, `get`, `dht`.
  *
- * @status Phase 2: peers by address and through the Mainline DHT.
+ * @status Phase 3: peers by address and through the Mainline DHT; manifests.
  * @issues None
  * @todo None
  */
@@ -15,6 +15,7 @@
 #include "../transfer/tsw_fetch.h"
 #include "../transfer/tsw_seeder.h"
 #include "tswarm_dht_commands.h"
+#include "tswarm_manifest_commands.h"
 
 #include <signal.h>
 #include <stdio.h>
@@ -32,6 +33,7 @@ static int print_usage(void) {
             "       tswarm get <sha256> --size N -o PATH [--root HEX] [--peer HOST:PORT]... [--web URL]...\n"
             "                  [--web-streams N] [--web-protocols CURL_PROTO] [DHT options]\n"
             "       tswarm dht lookup | node ...\n"
+            "       tswarm manifest build | from-hf | show ...\n"
             "DHT options: --no-dht  --dht-node HOST:PORT...  --no-public-bootstrap  --state-dir DIR\n"
             "(state, incl. dht.dat, in ~/.tensorswarm by default)\n");
     return 2;
@@ -157,5 +159,6 @@ int main(int argc, char **argv) {
     if (argc >= 3 && strcmp(argv[1], "seed") == 0) return run_seed_command(argc, argv);
     if (argc >= 3 && strcmp(argv[1], "get") == 0) return run_get_command(argc, argv);
     if (argc >= 2 && strcmp(argv[1], "dht") == 0) return tswarm_dht_command(argc, argv);
+    if (argc >= 2 && strcmp(argv[1], "manifest") == 0) return tswarm_manifest_command(argc, argv);
     return print_usage();
 }

@@ -118,3 +118,17 @@ void tsw_file_record_lookup_key(const uint8_t sha256[32], uint8_t key[20]) {
 uint64_t tsw_file_record_piece_count(const tsw_file_record *record) {
     return (record->size + TSW_CANONICAL_PIECE_LENGTH - 1) / TSW_CANONICAL_PIECE_LENGTH;
 }
+
+int tsw_file_record_compute_bytes(const uint8_t *data, size_t length, tsw_file_record *record) {
+    if (length == 0) return -2;
+    tsw_merkle_builder *builder = malloc(sizeof *builder);
+    if (!builder) return -3;
+    tsw_merkle_builder_init(builder, TSW_CANONICAL_PIECE_LENGTH);
+    tsw_merkle_builder_update(builder, data, length);
+    int finish = tsw_merkle_builder_finish(builder, record->pieces_root);
+    tsw_merkle_builder_free(builder);
+    free(builder);
+    tsw_sha256_digest(data, length, record->sha256);
+    record->size = length;
+    return finish == 0 ? 0 : -3;
+}
