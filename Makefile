@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# TensorSwarm — build the library, the CLI and the host tests. Portable C11; x86-64-v2 baseline (no AVX).
+CC      ?= cc
+CFLAGS  ?= -O2 -g
+CFLAGS  += -std=c11 -Wall -Wextra -Wpedantic -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE -MMD -MP -pthread
+BUILD   := build
+
+LIB_SOURCES := src/hash/tsw_sha256.c src/hash/tsw_hex.c src/hash/tsw_merkle.c \
+               src/buffer/tsw_byte_buffer.c src/bencode/tsw_bencode.c src/record/tsw_file_record.c \
+               src/wire/tsw_wire_message.c src/wire/tsw_extended_handshake.c src/wire/tsw_peer_id.c \
+               src/net/tsw_tcp_socket.c src/transfer/tsw_seeder.c src/transfer/tsw_peer_source.c \
+               src/transfer/tsw_webseed_source.c src/transfer/tsw_fetch_resume.c src/transfer/tsw_fetch.c
+LIB_OBJECTS := $(LIB_SOURCES:%.c=$(BUILD)/%.o)
+LIBRARY     := $(BUILD)/libtensorswarm.a
+CLI         := $(BUILD)/tswarm
+TESTS       := $(BUILD)/test_sha256 $(BUILD)/test_merkle $(BUILD)/test_bencode $(BUILD)/test_wire
+
+all: $(LIBRARY) $(CLI)
+
+$(BUILD)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(LIBRARY): $(LIB_OBJECTS)
+	ar rcs $@ $^
+
+$(CLI): $(BUILD)/src/cli/tswarm_main.o $(LIBRARY)
+	$(CC) $(CFLAGS) $^ -o $@
+
+$(BUILD)/test_%: $(BUILD)/test/host/test_%.o $(LIBRARY)
+	$(CC) $(CFLAGS) $^ -o $@
+
+$(BUILD)/tsw_test_flip_proxy: $(BUILD)/test/host/tsw_test_flip_proxy.o $(LIBRARY)
+	$(CC) $(CFLAGS) $^ -o $@
+
+test: $(TESTS) $(CLI) $(BUILD)/tsw_test_flip_proxy
+	@set -e; for t in $(TESTS); do $$t; done
+	@sh test/host/test_merkle_reference.sh $(CLI) $(BUILD)/test_fixtures
+	@sh test/host/test_fetch_local.sh $(CLI) $(BUILD)/tsw_test_flip_proxy $(BUILD)/test_fetch
+
+clean:
+	rm -rf $(BUILD)
+
+.PHONY: all test clean
+-include $(shell find $(BUILD) -name '*.d' 2>/dev/null)
+
+# Fuzz targets: every parser of untrusted bytes, under ASan + UBSan (CODING.md, Security).
+FUZZ_FLAGS   := -std=c11 -g -O1 -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE -pthread \
+                -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
+FUZZ_TARGETS := $(BUILD)/fuzz_bencode $(BUILD)/fuzz_wire_message
+FUZZ_ITERATIONS ?= 200000
+
+$(BUILD)/fuzz_%: test/fuzz/fuzz_%.c test/fuzz/tsw_fuzz_driver.c $(LIB_SOURCES)
+	@mkdir -p $(BUILD)
+	$(CC) $(FUZZ_FLAGS) $^ -o $@
+
+fuzz: $(FUZZ_TARGETS)
+	@set -e; for t in $(FUZZ_TARGETS); do $$t $(FUZZ_ITERATIONS); done
+
+.PHONY: fuzz

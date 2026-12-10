@@ -1,0 +1,44 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 David (Corey) Herrera */
+/**
+ * @file tsw_fetch.h
+ * @brief Fetches one file by its original sha256 (spec §6): peers and web seeds as parallel sources, every piece
+ *        verified against the root-checked piece layer before it is written, an in-order window so the final sha256
+ *        runs during the download, a bad source dropped at its first bad piece, resume from `<out>.part`, and the
+ *        publisher's sha256 checked before the file is renamed into place.
+ *
+ * @status Phase 1: peers given by address (no DHT yet).
+ * @issues With no root and no peer (web seeds only) pieces are not checked one by one; only the final sha256.
+ * @todo None
+ */
+
+#ifndef TSW_FETCH_H
+#define TSW_FETCH_H
+
+#include <stdint.h>
+
+typedef struct {
+    const char  *output_path;
+    uint8_t      sha256[32];
+    uint64_t     size;
+    int          have_root;           /* root given by the caller (anchored, spec §6.2) */
+    uint8_t      root[32];
+    const char **peer_endpoints;      /* "host:port" */
+    int          peer_count;
+    const char **web_urls;
+    int          web_count;
+    const char  *web_protocols;       /* curl --proto, default "=https" */
+} tsw_fetch_request;
+
+typedef struct {
+    uint64_t bytes_from_peers;
+    uint64_t bytes_from_web;
+    uint64_t pieces_reused;           /* verified pieces kept from an earlier `.part` */
+    int      sources_dropped;         /* sources that sent a bad piece */
+    int      root_was_claimed;        /* root came from a peer, not the caller */
+} tsw_fetch_report;
+
+/** @return 0 when the file is in place with the publisher's sha256, -1 otherwise (reason on stderr). */
+int tsw_fetch_run(const tsw_fetch_request *request, tsw_fetch_report *report);
+
+#endif
