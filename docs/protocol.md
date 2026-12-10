@@ -230,3 +230,13 @@ appear at most once; at most 16 web seeds and 16 peers; links are at most 16 KiB
 
 A magnet link names only `infohash_v2`; it needs `xl` (the size). The first peer whose `tsw` record hashes to that
 infohash anchors sha256, size and root (the info dict commits to all three).
+
+## 10. Ingot transfer form
+
+A manifest file may carry `ingot`: the record of an `.ingot` file that decodes (foundry `ingot/`, format versions 2–5)
+to exactly that file. The `.ingot` is its own canonical torrent (`K_file` of its sha256), served by holders next to the
+original as `<path>.ingot`. A downloader prefers the Ingot form when it has a source and the form needs no base; each
+verified `.ingot` piece, in order, streams through a pipe into the decoder while the rest downloads. The rebuilt file
+is written to `<path>.decode`, capped at the original's size, hashed independently of the decoder, and renamed into
+place only if its sha256 is the original's; otherwise it is deleted and the original is fetched. The `.ingot` is
+deleted after decoding unless `--keep-ingot` (to seed the Ingot form). Delta forms (`base_sha256`) are not used yet.

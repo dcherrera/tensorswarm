@@ -178,6 +178,11 @@ static int hash_pieces_in_order(fetch_job *job, tsw_sha256_context *sha) {
             return -1;
         }
         tsw_sha256_update(sha, buffer, length);
+        if (job->request->verified_prefix &&
+            job->request->verified_prefix(job->request->verified_prefix_context, buffer, length) != 0) {
+            free(buffer);
+            return -1;
+        }
         pthread_mutex_lock(&job->lock);
         job->hash_cursor++;
         pthread_cond_broadcast(&job->changed);

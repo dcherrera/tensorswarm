@@ -5,6 +5,25 @@ CFLAGS  ?= -O2 -g
 override CFLAGS += -std=c11 -Wall -Wextra -Wpedantic -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE -MMD -MP -pthread
 BUILD   := build
 
+# Ingot codec from the pinned foundry submodule (spec D6): only ingot/ core, codec and container sources, built with
+# foundry's own flags (third-party code: its warnings are foundry's to fix, upstream).
+FOUNDRY        := third_party/foundry
+FOUNDRY_CFLAGS := -std=c11 -O2 -g -I$(FOUNDRY) -D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -pthread -MMD -MP
+INGOT_SOURCES  := $(addprefix $(FOUNDRY)/ingot/, \
+                  core/ingot_error.c core/ingot_hash.c core/ingot_parallel.c core/ingot_rans.c core/ingot_input.c \
+                  core/ingot_ggml.c codec/ingot_block.c codec/ingot_plain.c codec/ingot_delta.c codec/ingot_fcoder.c \
+                  codec/ingot_qtensor.c codec/ingot_q8.c codec/ingot_kquant.c codec/ingot_kquant_fields.c \
+                  codec/ingot_blockdelta.c codec/ingot_predict.c codec/ingot_predict_plan.c codec/ingot_match.c \
+                  codec/ingot_match_plan.c codec/ingot_match_search.c codec/ingot_tensor_codec.c \
+                  container/ingot_header.c container/ingot_layout.c container/ingot_writer.c \
+                  container/ingot_writer_tensor.c container/ingot_predict_rules.c container/ingot_writer_match.c \
+                  container/ingot_match_pools.c container/ingot_reader.c container/ingot_stream.c \
+                  container/ingot_base.c container/ingot_dirtail.c) \
+                  $(FOUNDRY)/tt/convert/ft_sha256.c $(FOUNDRY)/safetensors/safetensors.c
+INGOT_OBJECTS  := $(INGOT_SOURCES:%.c=$(BUILD)/%.o)
+INGOT_LIBRARY  := $(BUILD)/libingot.a
+INGOT_CLI      := $(BUILD)/ingot
+
 LIB_SOURCES := src/hash/tsw_sha256.c src/hash/tsw_hex.c src/hash/tsw_merkle.c \
                src/buffer/tsw_byte_buffer.c src/bencode/tsw_bencode.c src/record/tsw_file_record.c \
                src/wire/tsw_wire_message.c src/wire/tsw_extended_handshake.c src/wire/tsw_peer_id.c \
@@ -31,8 +50,12 @@ $(LIBRARY): $(LIB_OBJECTS)
 	ar rcs $@ $^
 
 $(CLI): $(BUILD)/src/cli/tswarm_main.o $(BUILD)/src/cli/tswarm_dht_commands.o $(BUILD)/src/cli/tswarm_manifest_commands.o \
-          $(BUILD)/src/cli/tswarm_model_commands.o $(LIBRARY)
-	$(CC) $(CFLAGS) $^ -o $@
+          $(BUILD)/src/cli/tswarm_model_commands.o $(LIBRARY) \
+          $(BUILD)/src/ingot/tsw_ingot_decode.o $(INGOT_LIBRARY)
+	$(CC) $(CFLAGS) $^ -lm -o $@
+
+# The Ingot glue includes foundry headers; only the CLI links it (with libingot).
+$(BUILD)/src/ingot/tsw_ingot_decode.o: override CFLAGS += -I$(FOUNDRY)
 
 $(BUILD)/test_%: $(BUILD)/test/host/test_%.o $(LIBRARY)
 	$(CC) $(CFLAGS) $^ -o $@
@@ -46,7 +69,7 @@ $(BUILD)/tsw_test_flip_proxy: $(BUILD)/test/host/tsw_test_flip_proxy.o $(LIBRARY
 $(BUILD)/tsw_test_impersonate_proxy: $(BUILD)/test/host/tsw_test_impersonate_proxy.o $(LIBRARY)
 	$(CC) $(CFLAGS) $^ -o $@
 
-test: $(TESTS) $(CLI) $(BUILD)/tsw_test_flip_proxy $(BUILD)/tsw_test_impersonate_proxy $(BUILD)/test_libtorrent_roots
+test: $(TESTS) $(CLI) $(INGOT_CLI) $(BUILD)/tsw_test_safetensors $(BUILD)/tsw_test_flip_proxy $(BUILD)/tsw_test_impersonate_proxy $(BUILD)/test_libtorrent_roots
 	@set -e; for t in $(TESTS); do $$t; done
 	@$(BUILD)/test_libtorrent_roots test/reference/libtorrent
 	@sh test/host/test_merkle_reference.sh $(CLI) $(BUILD)/test_fixtures
@@ -54,6 +77,7 @@ test: $(TESTS) $(CLI) $(BUILD)/tsw_test_flip_proxy $(BUILD)/tsw_test_impersonate
 	@sh test/host/test_dht_local.sh $(CLI) $(BUILD)/test_dht_local
 	@sh test/host/test_manifest_cli.sh $(CLI) $(BUILD)/test_manifest_cli
 	@sh test/host/test_model_local.sh $(CLI) $(BUILD)/tsw_test_flip_proxy $(BUILD)/test_model_local
+	@sh test/host/test_ingot_local.sh $(CLI) $(INGOT_CLI) $(BUILD)/tsw_test_safetensors $(BUILD)/test_ingot_local
 
 clean:
 	rm -rf $(BUILD)
@@ -65,7 +89,7 @@ clean:
 FUZZ_FLAGS   := -std=c11 -g -O1 -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE -pthread \
                 -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
 FUZZ_TARGETS := $(BUILD)/fuzz_bencode $(BUILD)/fuzz_wire_message $(BUILD)/fuzz_dht $(BUILD)/fuzz_manifest \
-                $(BUILD)/fuzz_link $(BUILD)/fuzz_json $(BUILD)/fuzz_tsw_get
+                $(BUILD)/fuzz_link $(BUILD)/fuzz_json $(BUILD)/fuzz_tsw_get $(BUILD)/fuzz_ingot
 FUZZ_ITERATIONS ?= 200000
 
 $(BUILD)/fuzz_%: test/fuzz/fuzz_%.c test/fuzz/tsw_fuzz_driver.c $(LIB_SOURCES)
@@ -76,3 +100,27 @@ fuzz: $(FUZZ_TARGETS)
 	@set -e; for t in $(FUZZ_TARGETS); do $$t $(FUZZ_ITERATIONS); done
 
 .PHONY: fuzz
+
+
+$(INGOT_OBJECTS): $(BUILD)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(FOUNDRY_CFLAGS) -c $< -o $@
+
+$(INGOT_LIBRARY): $(INGOT_OBJECTS)
+	ar rcs $@ $^
+
+# The encoder CLI, for tests and for making .ingot forms (tswarm only decodes).
+$(INGOT_CLI): $(FOUNDRY)/ingot/cli/ingot_main.c $(FOUNDRY)/ingot/cli/ingot_cli_info.c $(INGOT_LIBRARY)
+	$(CC) $(FOUNDRY_CFLAGS) $^ -lm -o $@
+
+$(BUILD)/tsw_test_safetensors: $(BUILD)/test/host/tsw_test_safetensors.o
+	$(CC) $(CFLAGS) $^ -o $@
+
+# The Ingot decoder as tswarm drives it, under ASan + UBSan (foundry sources, foundry flags).
+$(BUILD)/fuzz_ingot: test/fuzz/fuzz_ingot.c test/fuzz/fuzz_ingot_seed.h test/fuzz/tsw_fuzz_driver.c src/ingot/tsw_ingot_decode.c \
+                    src/hash/tsw_sha256.c $(INGOT_SOURCES)
+	@mkdir -p $(BUILD)
+	$(CC) -std=c11 -g -O1 -I$(FOUNDRY) -D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -pthread \
+	      -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
+	      test/fuzz/fuzz_ingot.c test/fuzz/tsw_fuzz_driver.c src/ingot/tsw_ingot_decode.c src/hash/tsw_sha256.c \
+	      $(INGOT_SOURCES) -lm -o $@
