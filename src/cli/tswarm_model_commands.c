@@ -13,6 +13,7 @@
 #include "tswarm_dht_commands.h"
 #include "tswarm_manifest_commands.h"
 #include "../hash/tsw_hex.h"
+#include "../ingot/tsw_ingot_decode.h"
 #include "../manifest/tsw_link.h"
 #include "../manifest/tsw_manifest.h"
 #include "../net/tsw_tcp_socket.h"
@@ -34,6 +35,7 @@
 #define MODEL_MAX_ENDPOINTS    64
 #define MODEL_MAX_WEB          (TSW_MANIFEST_MAX_WEB + 2)
 #define HF_RESOLVE_BASE        "https://huggingface.co"
+#define MODEL_DECODE_THREADS   2
 
 /* ---- seed ---- */
 
@@ -50,30 +52,40 @@ static int already_served(const seed_state *state, const uint8_t sha256[32]) {
     return 0;
 }
 
-/* Opens each manifest file present under dir whose bytes match the manifest; reports the others. */
+/* Serves path when its bytes match record (and root, when known); says why not otherwise. @return 0, or -1 (memory). */
+static int serve_if_matching(seed_state *state, const char *path, const char *name, const tsw_file_record *record, int has_root) {
+    if (record->size == 0 || already_served(state, record->sha256)) return 0;
+    if (access(path, R_OK) != 0) {
+        printf("missing %s (not served)\n", name);
+        return 0;
+    }
+    tsw_served_file *grown = realloc(state->files, (state->file_count + 1) * sizeof *grown);
+    if (!grown) return -1;
+    state->files = grown;
+    tsw_served_file *served = &state->files[state->file_count];
+    if (tsw_served_file_open(path, served) != 0) return 0;
+    if (served->record.size != record->size || memcmp(served->record.sha256, record->sha256, 32) != 0 ||
+        (has_root && memcmp(served->record.pieces_root, record->pieces_root, 32) != 0)) {
+        printf("differs %s (sha256 or size is not the manifest's; not served)\n", name);
+        tsw_served_file_close(served);
+        return 0;
+    }
+    state->file_count++;
+    printf("serving %s\n", name);
+    return 0;
+}
+
+/* Every manifest file present under dir, and its `.ingot` form when present. */
 static int add_manifest_files(seed_state *state, const char *dir, const tsw_manifest *manifest) {
     for (size_t i = 0; i < manifest->file_count; i++) {
         const tsw_manifest_file *entry = &manifest->files[i];
-        if (entry->record.size == 0 || already_served(state, entry->record.sha256)) continue;
-        char path[4096];
+        char path[4096], name[TSW_PATH_MAX_LENGTH + 8];
         snprintf(path, sizeof path, "%s/%s", dir, entry->path);
-        if (access(path, R_OK) != 0) {
-            printf("missing %s (not served)\n", entry->path);
-            continue;
-        }
-        tsw_served_file *grown = realloc(state->files, (state->file_count + 1) * sizeof *grown);
-        if (!grown) return -1;
-        state->files = grown;
-        tsw_served_file *served = &state->files[state->file_count];
-        if (tsw_served_file_open(path, served) != 0) continue;
-        if (served->record.size != entry->record.size || memcmp(served->record.sha256, entry->record.sha256, 32) != 0 ||
-            (entry->has_root && memcmp(served->record.pieces_root, entry->record.pieces_root, 32) != 0)) {
-            printf("differs %s (sha256 or size is not the manifest's; not served)\n", entry->path);
-            tsw_served_file_close(served);
-            continue;
-        }
-        state->file_count++;
-        printf("serving %s\n", entry->path);
+        if (serve_if_matching(state, path, entry->path, &entry->record, entry->has_root) != 0) return -1;
+        if (!entry->ingot.present) continue;
+        snprintf(path, sizeof path, "%s/%s.ingot", dir, entry->path);
+        snprintf(name, sizeof name, "%s.ingot", entry->path);
+        if (access(path, R_OK) == 0 && serve_if_matching(state, path, name, &entry->ingot.record, 1) != 0) return -1;
     }
     return 0;
 }
@@ -162,6 +174,9 @@ typedef struct {
     const char         *web_protocols;
     int                 web_streams;
     int                 no_hf_web;
+    int                 no_ingot;           /* fetch originals even when a manifest lists an Ingot form */
+    int                 keep_ingot;         /* keep the .ingot after decoding (to seed the Ingot form) */
+    const char         *ingot_web_base;     /* tests: base + "/" + path + ".ingot" */
     char                endpoints[MODEL_MAX_ENDPOINTS][128];   /* link + --peer + manifest swarm */
     int                 endpoint_count;
     tswarm_dht_options  dht;
@@ -181,6 +196,7 @@ static int parse_get_option(model_get *get, const char *option, const char *valu
     else if (strcmp(option, "--manifest-file") == 0) get->manifest_file = value;
     else if (strcmp(option, "--peer") == 0) return add_endpoint(get, value);
     else if (strcmp(option, "--web-base") == 0) get->web_base = value;
+    else if (strcmp(option, "--ingot-web-base") == 0) get->ingot_web_base = value;
     else if (strcmp(option, "--web-protocols") == 0) get->web_protocols = value;
     else if (strcmp(option, "--web-streams") == 0) {
         get->web_streams = atoi(value);
@@ -201,8 +217,10 @@ static int parse_get_options(int argc, char **argv, model_get *get) {
         int dht_option = tswarm_dht_parse_option(argc, argv, &i, &get->dht);
         if (dht_option < 0) return -1;
         if (dht_option == 1) continue;
-        if (strcmp(argv[i], "--no-hf-web") == 0) {
-            get->no_hf_web = 1;
+        if (strcmp(argv[i], "--no-hf-web") == 0 || strcmp(argv[i], "--no-ingot") == 0 || strcmp(argv[i], "--keep-ingot") == 0) {
+            if (argv[i][5] == 'h') get->no_hf_web = 1;
+            else if (argv[i][2] == 'n') get->no_ingot = 1;
+            else get->keep_ingot = 1;
             continue;
         }
         if (i + 1 >= argc || parse_get_option(get, argv[i], argv[i + 1]) != 0) return -1;
@@ -300,32 +318,78 @@ static void build_web_list(const model_get *get, const tsw_manifest *manifest, c
     for (int i = 0; i < webs->count; i++) webs->pointers[i] = webs->urls[i];
 }
 
-static int fetch_one_file(model_get *get, const tsw_manifest *manifest, const tsw_manifest_file *file, const char *path) {
+/* Fetches one record to path from the shared peers, holders of its K_file and the given web seeds. */
+static int fetch_record(model_get *get, const tsw_file_record *record, int has_root, web_list *webs, const char *path,
+                        tsw_ingot_decoder *decoder, tsw_fetch_report *report) {
     char endpoints[MODEL_MAX_ENDPOINTS][128];
     const char *peers[MODEL_MAX_ENDPOINTS];
     int count = get->endpoint_count;
     memcpy(endpoints, get->endpoints, sizeof endpoints);
     if (get->session) {
         uint8_t key[20];
-        tsw_file_record_lookup_key(file->record.sha256, key);
+        tsw_file_record_lookup_key(record->sha256, key);
         count = tswarm_dht_session_find(get->session, key, "K_file", endpoints, count, MODEL_MAX_ENDPOINTS);
     }
     for (int i = 0; i < count; i++) peers[i] = endpoints[i];
+    if (count == 0 && webs->count == 0) return -1;
+    tsw_fetch_request request = { .output_path = path, .size = record->size, .have_root = has_root,
+                                  .peer_endpoints = peers, .peer_count = count, .web_urls = webs->pointers,
+                                  .web_count = webs->count, .web_protocols = get->web_protocols,
+                                  .web_streams = get->web_streams,
+                                  .verified_prefix = decoder ? tsw_ingot_decoder_feed : NULL, .verified_prefix_context = decoder };
+    memcpy(request.sha256, record->sha256, 32);
+    memcpy(request.root, record->pieces_root, 32);
+    char bad_roots[4096];
+    if (tswarm_dht_state_file(&get->dht, "bad_roots", bad_roots, sizeof bad_roots) == 0) request.bad_roots_path = bad_roots;
+    return tsw_fetch_run(&request, report);
+}
+
+static int fetch_one_file(model_get *get, const tsw_manifest *manifest, const tsw_manifest_file *file, const char *path) {
     web_list *webs = malloc(sizeof *webs);
     if (!webs) return -1;
     build_web_list(get, manifest, file, webs);
-    tsw_fetch_request request = { .output_path = path, .size = file->record.size, .have_root = file->has_root,
-                                  .peer_endpoints = peers, .peer_count = count, .web_urls = webs->pointers,
-                                  .web_count = webs->count, .web_protocols = get->web_protocols,
-                                  .web_streams = get->web_streams };
-    memcpy(request.sha256, file->record.sha256, 32);
-    memcpy(request.root, file->record.pieces_root, 32);
-    char bad_roots[4096];
-    if (tswarm_dht_state_file(&get->dht, "bad_roots", bad_roots, sizeof bad_roots) == 0) request.bad_roots_path = bad_roots;
     tsw_fetch_report report;
-    int result = tsw_fetch_run(&request, &report);
+    memset(&report, 0, sizeof report);
+    int result = fetch_record(get, &file->record, file->has_root, webs, path, NULL, &report);
     printf("%s %s: %llu bytes from peers, %llu from web seeds\n", result == 0 ? "verified" : "failed", file->path,
            (unsigned long long)report.bytes_from_peers, (unsigned long long)report.bytes_from_web);
+    fflush(stdout);
+    free(webs);
+    return result;
+}
+
+static int ingot_form_usable(const model_get *get, const tsw_manifest_file *file) {
+    const tsw_manifest_ingot *ingot = &file->ingot;
+    return !get->no_ingot && ingot->present && !ingot->has_base && ingot->format >= 2 && ingot->format <= 5;
+}
+
+/* The Ingot form (spec §6.4): its verified prefix streams into the decoder; the rebuilt file must be the original. */
+static int fetch_ingot_form(model_get *get, const tsw_manifest_file *file, const char *path) {
+    const tsw_manifest_ingot *ingot = &file->ingot;
+    char ingot_path[8300], leftover[8400];
+    snprintf(ingot_path, sizeof ingot_path, "%s.ingot", path);
+    web_list *webs = malloc(sizeof *webs);
+    if (!webs) return -1;
+    webs->count = 0;
+    for (int i = 0; i < ingot->web_count && webs->count < MODEL_MAX_WEB; i++)
+        snprintf(webs->urls[webs->count++], sizeof webs->urls[0], "%s", ingot->web[i]);
+    if (get->ingot_web_base) snprintf(webs->urls[webs->count++], sizeof webs->urls[0], "%s/%s.ingot", get->ingot_web_base, file->path);
+    for (int i = 0; i < webs->count; i++) webs->pointers[i] = webs->urls[i];
+    tsw_ingot_decoder *decoder = tsw_ingot_decoder_start(path, file->record.sha256, file->record.size, ingot->record.size,
+                                                         MODEL_DECODE_THREADS);
+    tsw_fetch_report report;
+    memset(&report, 0, sizeof report);
+    int fetched = decoder ? fetch_record(get, &ingot->record, 1, webs, ingot_path, decoder, &report) : -1;
+    int result = decoder ? tsw_ingot_decoder_finish(decoder, fetched == 0) : -1;
+    if (result == 0)
+        printf("verified %s via its Ingot form (%llu of %llu bytes): %llu bytes from peers, %llu from web seeds\n", file->path,
+               (unsigned long long)ingot->record.size, (unsigned long long)file->record.size,
+               (unsigned long long)report.bytes_from_peers, (unsigned long long)report.bytes_from_web);
+    if (result != 0 || !get->keep_ingot) unlink(ingot_path);
+    snprintf(leftover, sizeof leftover, "%s.part", ingot_path);
+    if (result != 0) unlink(leftover);
+    snprintf(leftover, sizeof leftover, "%s.part.state", ingot_path);
+    if (result != 0) unlink(leftover);
     fflush(stdout);
     free(webs);
     return result;
@@ -350,7 +414,11 @@ static int place_file(model_get *get, const tsw_manifest *manifest, int root_fd,
         char path[8192];
         snprintf(path, sizeof path, "%s/%s", get->output_dir, file->path);
         if (already_verified(path, file)) printf("verified %s (already in place)\n", file->path);
-        else result = fetch_one_file(get, manifest, file, path);
+        else if (ingot_form_usable(get, file) && fetch_ingot_form(get, file, path) == 0) result = 0;
+        else {
+            if (ingot_form_usable(get, file)) printf("Ingot form of %s unavailable or wrong; fetching the original\n", file->path);
+            result = fetch_one_file(get, manifest, file, path);
+        }
     }
     close(parent);
     return result;

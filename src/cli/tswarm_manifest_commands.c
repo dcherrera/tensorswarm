@@ -11,6 +11,7 @@
 
 #include "tswarm_manifest_commands.h"
 #include "../hash/tsw_hex.h"
+#include "../ingot/tsw_ingot_decode.h"
 #include "../manifest/tsw_hf_listing.h"
 #include "../manifest/tsw_link.h"
 #include "../net/tsw_http_get.h"
@@ -32,8 +33,8 @@
 
 static int usage(void) {
     fprintf(stderr,
-            "usage: tswarm manifest build <dir> --licence SPDX [--licence-file PATH] [--name NAME] -o OUT\n"
-            "       tswarm manifest from-hf <org/name> [REVISION] [--local DIR] -o OUT\n"
+            "usage: tswarm manifest build <dir> --licence SPDX [--licence-file PATH] [--name NAME] -o OUT [--ingot]\n"
+            "       tswarm manifest from-hf <org/name> [REVISION] [--local DIR [--ingot]] -o OUT\n"
             "                               [--hf-base URL --web-protocols CURL_PROTO]   (tests only)\n"
             "       tswarm manifest show <manifest file>\n");
     return 2;
@@ -159,8 +160,55 @@ static int keep_path(const char *path) {
     return 1;
 }
 
+static int list_has(const path_list *list, const char *path) {
+    for (size_t i = 0; i < list->count; i++)
+        if (strcmp(list->paths[i], path) == 0) return 1;
+    return 0;
+}
+
+/* Attaches root/<path>.ingot as the file's Ingot form (spec §6.4). @return 0, or -1. */
+static int attach_ingot_form(tsw_manifest_file *file, const char *root) {
+    char full[4096];
+    uint32_t version;
+    int has_base;
+    snprintf(full, sizeof full, "%s/%s.ingot", root, file->path);
+    if (tsw_ingot_read_header(full, &version, &has_base) != 0 || tsw_file_record_compute(full, &file->ingot.record, NULL) != 0) {
+        fprintf(stderr, "tswarm: %s is not a readable .ingot file\n", full);
+        return -1;
+    }
+    if (has_base) {
+        printf("skipped Ingot form of %s (delta forms need a base; not supported yet)\n", file->path);
+        return 0;
+    }
+    file->ingot.present = 1;
+    file->ingot.format = version;
+    printf("ingot %s: %llu of %llu bytes (format %u)\n", file->path, (unsigned long long)file->ingot.record.size,
+           (unsigned long long)file->record.size, version);
+    return 0;
+}
+
+/* Adds the kept files; with ingot, "X.ingot" next to X becomes X's Ingot form instead of a file of its own. */
+static int add_local_files(tsw_manifest *manifest, const char *root, const path_list *list, int ingot) {
+    for (size_t i = 0; i < list->count; i++) {
+        const char *path = list->paths[i];
+        size_t length = strlen(path);
+        char original[4096];
+        snprintf(original, sizeof original, "%.*s", (int)(length > 6 ? length - 6 : 0), path);
+        if (ingot && length > 6 && strcmp(path + length - 6, ".ingot") == 0 && list_has(list, original)) continue;
+        if (!keep_path(path)) continue;
+        if (add_local_file(manifest, root, path) != 0) return -1;
+        char sibling[4096];
+        snprintf(sibling, sizeof sibling, "%s.ingot", path);
+        tsw_manifest_file *file = &manifest->files[manifest->file_count - 1];
+        if (ingot && file->record.size > 0 && list_has(list, sibling) && attach_ingot_form(file, root) != 0) return -1;
+    }
+    return 0;
+}
+
 static int run_build(int argc, char **argv) {
     const char *root = argv[3], *out_path = NULL, *licence = NULL, *licence_file = NULL, *name = NULL;
+    int ingot = argc > 4 && strcmp(argv[argc - 1], "--ingot") == 0;
+    if (ingot) argc--;
     for (int i = 4; i + 1 < argc; i += 2) {
         if (strcmp(argv[i], "--licence") == 0) licence = argv[i + 1];
         else if (strcmp(argv[i], "--licence-file") == 0) licence_file = argv[i + 1];
@@ -173,8 +221,7 @@ static int run_build(int argc, char **argv) {
     tsw_manifest_init(&manifest);
     path_list list = { NULL, 0 };
     int result = collect_files(root, "", 0, &list);
-    for (size_t i = 0; result == 0 && i < list.count; i++)
-        if (keep_path(list.paths[i])) result = add_local_file(&manifest, root, list.paths[i]);
+    if (result == 0) result = add_local_files(&manifest, root, &list, ingot);
     snprintf(manifest.licence_spdx, sizeof manifest.licence_spdx, "%s", licence);
     if (licence_file) snprintf(manifest.licence_file, sizeof manifest.licence_file, "%s", licence_file);
     if (name) snprintf(manifest.name, sizeof manifest.name, "%s", name);
@@ -193,6 +240,7 @@ typedef struct {
     const char *repo;
     const char *revision;
     const char *local_dir;
+    int         ingot;          /* --ingot: attach <local>/<path>.ingot as Ingot forms */
     const char *base;
     const char *protocols;
     const char *out_path;
@@ -315,6 +363,10 @@ static int add_hf_files(const hf_options *options, const tsw_hf_listing *listing
         } else {
             result = hash_small_file(options, listing, file);
         }
+        char sibling[4096];
+        snprintf(sibling, sizeof sibling, "%s/%s.ingot", options->local_dir ? options->local_dir : "", entry->path);
+        if (result == 0 && options->ingot && file->record.size > 0 && access(sibling, R_OK) == 0)
+            result = attach_ingot_form(file, options->local_dir);
         if (result != 0) return -1;
         printf("%s %s %llu%s\n", entry->is_lfs ? "lfs" : "hashed", entry->path, (unsigned long long)entry->size,
                file->has_root || file->record.size == 0 ? "" : " (no root: peers supply it)");
@@ -330,14 +382,20 @@ static int parse_hf_options(int argc, char **argv, hf_options *options) {
     options->base = HF_DEFAULT_BASE;
     int i = 4;
     if (i < argc && argv[i][0] != '-') options->revision = argv[i++];
-    for (; i + 1 < argc; i += 2) {
+    for (; i < argc; i++) {
+        if (strcmp(argv[i], "--ingot") == 0) {
+            options->ingot = 1;
+            continue;
+        }
+        if (i + 1 >= argc) return -1;
         if (strcmp(argv[i], "--local") == 0) options->local_dir = argv[i + 1];
         else if (strcmp(argv[i], "--hf-base") == 0) options->base = argv[i + 1];
         else if (strcmp(argv[i], "--web-protocols") == 0) options->protocols = argv[i + 1];
         else if (strcmp(argv[i], "-o") == 0) options->out_path = argv[i + 1];
         else return -1;
+        i++;
     }
-    if (i != argc || !options->out_path) return -1;
+    if (!options->out_path || (options->ingot && !options->local_dir)) return -1;
     return name_is_plain(options->repo, "/") && strchr(options->repo, '/') && name_is_plain(options->revision, "") ? 0 : -1;
 }
 

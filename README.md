@@ -5,15 +5,17 @@ publisher already posts (for example the LFS sha256 on Hugging Face), so every d
 publisher's own hash. Pieces are verified as they arrive with BitTorrent v2 (BEP 52) Merkle roots; peers are found
 through the existing BitTorrent Mainline DHT; publishers can host files over HTTP as web seeds.
 
-Status: early development (Phase 2: peers found through the Mainline DHT from the sha256 alone). Not ready for use.
+Status: early development (Phase 3: whole models by manifest, Ingot transfer form). Not ready for use.
 
 ## Build
 
+    git clone --recursive https://github.com/dcherrera/tensorswarm   # or: git submodule update --init
     make          # build/libtensorswarm.a and build/tswarm
     make test     # host tests (needs openssl, xxd, shasum and curl)
     make fuzz     # fuzz targets for every parser, under ASan + UBSan
 
-C11, no dependencies beyond libc and the curl command. Runs on x86-64-v2 (no AVX) and arm64.
+C11, no dependencies beyond libc and the curl command; the Ingot decoder comes from the pinned
+`third_party/foundry` submodule (only its `ingot/` sources are built). Runs on x86-64-v2 (no AVX) and arm64.
 
 ## Use
 
@@ -28,6 +30,7 @@ C11, no dependencies beyond libc and the curl command. Runs on x86-64-v2 (no AVX
     tswarm seed <dir> --manifest M --listen 6881                  # serve a model and its manifest
     tswarm get tswarm:m/<id> -o DIR                               # a whole model: manifest from peers, then every file
     tswarm get --manifest-file M -o DIR                           # the same, with the manifest at hand
+    tswarm manifest build <dir> --licence SPDX -o M --ingot       # X.ingot next to X becomes X's Ingot form
 
 `get` looks the file up on the DHT and `seed` announces it there (every 30 minutes) unless `--no-dht` is given;
 state (`dht.dat`, `bad_roots`) lives in `~/.tensorswarm/` (`--state-dir`).

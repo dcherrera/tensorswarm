@@ -1,0 +1,4 @@
+[submodule "third_party/foundry"]
+	path = third_party/foundry
+	url = https://github.com/dcherrera/Foundry.git
+	shallow = true
