@@ -44,7 +44,7 @@ sleep 2
 
 get() {   # get <name> <args...>: runs tswarm get, output to $WORK/<name>.out, log to $WORK/<name>.log
     name=$1; shift
-    "$TSWARM" get "$SHA" --size "$SIZE" -o "$WORK/$name.out" --web-protocols =file --no-dht --state-dir "$WORK/state" "$@" \
+    "$TSWARM" get "$SHA" --size "$SIZE" -o "$WORK/$name.out" --web-protocols =file --no-dht --no-seed --state-dir "$WORK/state" "$@" \
         > "$WORK/$name.log" 2>&1
 }
 same_as_source() { [ -f "$1" ] && [ "$(shasum -a 256 "$1" | cut -d' ' -f1)" = "$SHA" ]; }
@@ -78,13 +78,13 @@ get wrong_root --peer 127.0.0.1:$SEED_PORT --root "$OTHER_ROOT"
 check "wrong root: fails" [ ! -f "$WORK/wrong_root.out" ]
 check "wrong root: peer refused" log_has wrong_root "describes a different file"
 
-"$TSWARM" get "$SHA" --size $((SIZE - 1)) -o "$WORK/wrong_size.out" --peer 127.0.0.1:$SEED_PORT --no-dht \
+"$TSWARM" get "$SHA" --size $((SIZE - 1)) -o "$WORK/wrong_size.out" --peer 127.0.0.1:$SEED_PORT --no-dht --no-seed \
     --state-dir "$WORK/state" > "$WORK/wrong_size.log" 2>&1
 check "wrong size: fails" [ ! -f "$WORK/wrong_size.out" ]
 
 # Kill -9 mid-download (pieces in flight through a slowed proxy), then resume from the `.part` state.
 pieces_done() { if [ -f "$1" ]; then tail -c +49 "$1" | od -An -tu1 | tr -s " " "\n" | grep -c "^1$"; else echo 0; fi; }
-"$TSWARM" get "$SHA" --size "$SIZE" -o "$WORK/killed.out" --root "$ROOT" --peer 127.0.0.1:$SLOW_PORT --no-dht \
+"$TSWARM" get "$SHA" --size "$SIZE" -o "$WORK/killed.out" --no-seed --root "$ROOT" --peer 127.0.0.1:$SLOW_PORT --no-dht \
     --state-dir "$WORK/state" > "$WORK/killed_first.log" 2>&1 &
 killed_pid=$!
 waited=0

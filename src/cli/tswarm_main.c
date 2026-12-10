@@ -17,6 +17,7 @@
 #include "tswarm_dht_commands.h"
 #include "tswarm_manifest_commands.h"
 #include "tswarm_model_commands.h"
+#include "tswarm_seed_options.h"
 #include "../manifest/tsw_link.h"
 #include "../transfer/tsw_peer_source.h"
 
@@ -25,22 +26,21 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define CLI_DEFAULT_PORT        6881
-#define CLI_MAX_CONNECTIONS     40
 #define CLI_MAX_SOURCES         32
 
 static int print_usage(void) {
     fprintf(stderr,
             "usage: tswarm record <file>\n"
-            "       tswarm seed <file> [--listen PORT] [DHT options]\n"
+            "       tswarm seed <file> [seeding options] [DHT options]\n"
             "       tswarm get <sha256 | tswarm:f/... | magnet:?...> --size N -o PATH [--root HEX] [--peer HOST:PORT]... [--web URL]...\n"
             "       tswarm get tswarm:m/<id> | --manifest-file M  -o DIR [--peer HOST:PORT]... [--no-hf-web]\n"
-            "       tswarm seed <dir> --manifest M... [--listen PORT]\n"
-            "                  [--web-streams N] [--web-protocols CURL_PROTO] [DHT options]\n"
+            "       tswarm seed <dir> --manifest M... [seeding options]\n"
+            "                  [--web-streams N] [--web-protocols CURL_PROTO] [seeding options] [DHT options]\n"
+            "       (get seeds what it downloaded until --seed-ratio, default 1.0; --no-seed exits at once)\n"
             "       tswarm dht lookup | node ...\n"
             "       tswarm manifest build | from-hf | show ...\n"
             "DHT options: --no-dht  --dht-node HOST:PORT...  --no-public-bootstrap  --state-dir DIR\n"
-            "(state, incl. dht.dat, in ~/.tensorswarm by default)\n");
+            "(state, incl. dht.dat, in ~/.tensorswarm by default)\n" TSWARM_SEED_OPTIONS_USAGE);
     return 2;
 }
 
@@ -68,38 +68,22 @@ static int run_record_command(const char *path) {
 
 static int run_seed_command(int argc, char **argv) {
     const char *path = argv[2];
-    long port = CLI_DEFAULT_PORT;
     tswarm_dht_options dht;
     tswarm_dht_options_init(&dht);
+    tswarm_seed_options seed;
+    tswarm_seed_options_init(&seed);
     for (int i = 3; i < argc; i++) {
         int dht_option = tswarm_dht_parse_option(argc, argv, &i, &dht);
-        if (dht_option < 0) return print_usage();
-        if (dht_option == 1) continue;
-        if (strcmp(argv[i], "--listen") == 0 && i + 1 < argc) port = strtol(argv[++i], NULL, 10);
-        else return print_usage();
+        int seed_option = dht_option == 0 ? tswarm_seed_parse_option(argc, argv, &i, &seed) : 0;
+        if (dht_option < 0 || seed_option < 0 || (dht_option == 0 && seed_option == 0)) return print_usage();
     }
-    if (port <= 0 || port > 65535) return print_usage();
     tsw_served_file served;
     if (tsw_served_file_open(path, &served) != 0) return 1;
-    int listen_fd = tsw_tcp_listen((uint16_t)port);
-    if (listen_fd < 0) {
-        fprintf(stderr, "tswarm: cannot listen on port %ld\n", port);
-        tsw_served_file_close(&served);
-        return 1;
-    }
     print_record(&served.record);
-    printf("seeding on port %ld\n", port);
-    fflush(stdout);
-    tswarm_dht_announce_list *announce = dht.enabled ? calloc(1, sizeof *announce) : NULL;
-    if (announce) tswarm_dht_add_file_keys(announce, &served.record);
-    if (dht.enabled && (!announce || tswarm_dht_start_announcer(&dht, announce, (uint16_t)port) != 0))
-        fprintf(stderr, "tswarm: DHT unavailable; seeding to peers that know this address only\n");
-    free(announce);
     tsw_seed_set set = { &served, 1, NULL, 0 };
-    tsw_seeder_run(&set, listen_fd, CLI_MAX_CONNECTIONS);
-    fprintf(stderr, "tswarm: accept failed; seeding stopped\n");
+    int result = tswarm_seed_serve(&seed, &dht, &set, seed.caps.ratio > 0);
     tsw_served_file_close(&served);
-    return 1;
+    return result;
 }
 
 static tsw_link first_link;   /* tswarm:f/ or magnet link given instead of a sha256 */
@@ -142,14 +126,30 @@ static int resolve_magnet_record(tsw_fetch_request *request) {
     return -1;
 }
 
+/* Seeds the file just downloaded until its ratio target (spec §9: seeding on by default, with caps). */
+static int seed_after_get(tswarm_seed_options *seed, tswarm_dht_options *dht, const char *path) {
+    if (!seed->ratio_given) seed->caps.ratio = TSW_SEED_DEFAULT_GET_RATIO;
+    if (seed->caps.ratio <= 0) {
+        fprintf(stderr, "tswarm: get seeds until a ratio; use --no-seed to skip seeding\n");
+        return 2;
+    }
+    tsw_served_file served;
+    if (tsw_served_file_open(path, &served) != 0) return 1;
+    tsw_seed_set set = { &served, 1, NULL, 0 };
+    int result = tswarm_seed_serve(seed, dht, &set, 1);
+    tsw_served_file_close(&served);
+    return result;
+}
+
 /* Parses get's options into request. @return 0, or -1 on a usage error. */
 static int parse_get_options(int argc, char **argv, tsw_fetch_request *request, const char **peers, const char **webs,
-                             tswarm_dht_options *dht) {
+                             tswarm_dht_options *dht, tswarm_seed_options *seed) {
     if (apply_first_argument(argv[2], request, peers, webs) != 0) return -1;
     for (int i = 3; i < argc; i++) {
         int dht_option = tswarm_dht_parse_option(argc, argv, &i, dht);
-        if (dht_option < 0) return -1;
-        if (dht_option == 1) continue;
+        int seed_option = dht_option == 0 ? tswarm_seed_parse_option(argc, argv, &i, seed) : 0;
+        if (dht_option < 0 || seed_option < 0) return -1;
+        if (dht_option == 1 || seed_option == 1) continue;
         const char *option = argv[i];
         const char *value = i + 1 < argc ? argv[i + 1] : NULL;
         if (!value) return -1;
@@ -181,7 +181,10 @@ static int run_get_command(int argc, char **argv) {
     memset(&request, 0, sizeof request);
     request.peer_endpoints = peers;
     request.web_urls = webs;
-    if (parse_get_options(argc, argv, &request, peers, webs, &dht) != 0) return print_usage();
+    tswarm_seed_options seed;
+    tswarm_seed_options_init(&seed);
+    if (parse_get_options(argc, argv, &request, peers, webs, &dht, &seed) != 0) return print_usage();
+    request.download_rate = seed.caps.download_rate;
     if (tswarm_dht_state_file(&dht, "bad_roots", bad_roots_path, sizeof bad_roots_path) == 0) request.bad_roots_path = bad_roots_path;
     if (strncmp(argv[2], "magnet:", 7) == 0) {
         tswarm_dht_session *session = dht.enabled ? tswarm_dht_session_open(&dht) : NULL;
@@ -210,7 +213,8 @@ static int run_get_command(int argc, char **argv) {
            result == 0 ? "verified" : "failed", (unsigned long long)report.bytes_from_peers,
            (unsigned long long)report.bytes_from_web, (unsigned long long)report.pieces_reused, report.sources_dropped,
            request.have_root ? "given" : report.root_was_claimed ? "claimed by peers" : "none (final sha256 only)");
-    return result == 0 ? 0 : 1;
+    if (result != 0) return 1;
+    return seed.no_seed ? 0 : seed_after_get(&seed, &dht, request.output_path);
 }
 
 static int has_argument(int argc, char **argv, const char *name) {

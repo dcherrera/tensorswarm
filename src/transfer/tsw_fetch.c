@@ -28,6 +28,7 @@
 
 #define FETCH_WINDOW_PIECES 64u
 #define FETCH_MAX_SOURCES   32
+#define FETCH_CHOKED_MAX_MS (10 * 60 * 1000)   /* a peer that keeps us choked this long is dropped */
 #define PIECE_TODO          0
 #define PIECE_IN_FLIGHT     1
 #define PIECE_DONE          2
@@ -47,6 +48,7 @@ typedef struct {
     int                      disk_error;
     char                     part_path[4096];
     char                     state_path[4096];
+    tsw_rate_limiter         download_limiter;
     pthread_mutex_t          lock;
     pthread_cond_t           changed;
 } fetch_job;
@@ -101,11 +103,39 @@ static void worker_leave(fetch_job *job, long piece, int dropped) {
     pthread_mutex_unlock(&job->lock);
 }
 
+/* @return 0, -1 failed, -3 the peer choked us (the piece goes back to the queue). */
 static int fetch_from_source(const fetch_worker *worker, uint64_t piece, uint8_t *buffer, size_t length) {
-    if (worker->peer) return tsw_peer_source_fetch_piece(worker->peer, (uint32_t)piece, buffer, length) == 0 ? 0 : -1;
+    if (worker->peer) {
+        int result = tsw_peer_source_fetch_piece(worker->peer, (uint32_t)piece, buffer, length);
+        return result == 0 || result == -3 ? result : -1;
+    }
     const char *protocols = worker->job->request->web_protocols ? worker->job->request->web_protocols
                                                                : TSW_WEBSEED_DEFAULT_PROTOCOLS;
-    return tsw_webseed_fetch_range(worker->url, protocols, piece * TSW_CANONICAL_PIECE_LENGTH, length, buffer);
+    int result = tsw_webseed_fetch_range(worker->url, protocols, piece * TSW_CANONICAL_PIECE_LENGTH, length, buffer);
+    if (result == 0) tsw_rate_limiter_take(&worker->job->download_limiter, length);
+    return result;
+}
+
+static void return_piece(fetch_job *job, long piece) {
+    pthread_mutex_lock(&job->lock);
+    job->piece_state[piece] = PIECE_TODO;
+    pthread_cond_broadcast(&job->changed);
+    pthread_mutex_unlock(&job->lock);
+}
+
+/* A choked peer's worker waits here for an unchoke. @return 0 unchoked, -1 give up (error, timeout, job over). */
+static int wait_while_choked(const fetch_worker *worker) {
+    fetch_job *job = worker->job;
+    for (int64_t waited = 0; waited < FETCH_CHOKED_MAX_MS; waited += 1000) {
+        pthread_mutex_lock(&job->lock);
+        int over = job->disk_error || job->hash_cursor >= job->piece_count;
+        pthread_mutex_unlock(&job->lock);
+        if (over) return -1;
+        int state = tsw_peer_source_wait_unchoked(worker->peer, 1000);
+        if (state <= 0) return state;
+    }
+    fprintf(stderr, "tswarm: peer %s kept us choked; dropped\n", worker->label);
+    return -1;
 }
 
 static void record_piece_done(fetch_job *job, const fetch_worker *worker, uint64_t piece, size_t length) {
@@ -125,6 +155,11 @@ static void *worker_thread(void *argument) {
     fetch_job *job = worker->job;
     uint8_t *buffer = malloc(TSW_CANONICAL_PIECE_LENGTH);
     for (long piece = -1; buffer;) {
+        if (worker->peer && !worker->peer->unchoked && wait_while_choked(worker) != 0) {
+            worker_leave(job, -1, 0);
+            free(buffer);
+            return NULL;
+        }
         pthread_mutex_lock(&job->lock);
         while ((piece = claim_piece(job, worker)) == -1 && !job->disk_error) pthread_cond_wait(&job->changed, &job->lock);
         pthread_mutex_unlock(&job->lock);
@@ -134,8 +169,12 @@ static void *worker_thread(void *argument) {
             return NULL;
         }
         size_t length = piece_bytes(job, (uint64_t)piece);
-        int dropped = 0;
-        if (fetch_from_source(worker, (uint64_t)piece, buffer, length) != 0) {
+        int dropped = 0, fetched = fetch_from_source(worker, (uint64_t)piece, buffer, length);
+        if (fetched == -3) {
+            return_piece(job, piece);
+            continue;
+        }
+        if (fetched != 0) {
             fprintf(stderr, "tswarm: source %s stopped responding; dropped\n", worker->label);
         } else if (!piece_is_valid(job, (uint64_t)piece, buffer, length)) {
             fprintf(stderr, "tswarm: piece %ld from %s failed verification; source dropped, nothing written\n",
@@ -354,8 +393,10 @@ static void resume_earlier_pieces(fetch_job *job) {
 
 static int start_workers(fetch_job *job, tsw_peer_source *peers, int peer_count, fetch_worker *workers, pthread_t *threads) {
     int count = 0;
-    for (int i = 0; i < peer_count; i++)
+    for (int i = 0; i < peer_count; i++) {
+        peers[i].download_limiter = &job->download_limiter;
         workers[count++] = (fetch_worker){ job, &peers[i], NULL, peers[i].endpoint };
+    }
     int streams = job->request->web_streams > 0 ? job->request->web_streams : TSW_FETCH_DEFAULT_WEB_STREAMS;
     if (streams > TSW_FETCH_MAX_WEB_STREAMS) streams = TSW_FETCH_MAX_WEB_STREAMS;
     for (int i = 0; i < job->request->web_count; i++)
@@ -461,7 +502,9 @@ int tsw_fetch_run(const tsw_fetch_request *request, tsw_fetch_report *report) {
     }
     pthread_mutex_init(&job.lock, NULL);
     pthread_cond_init(&job.changed, NULL);
+    tsw_rate_limiter_init(&job.download_limiter, request->download_rate);
     int result = run_job(&job);
+    tsw_rate_limiter_destroy(&job.download_limiter);
     pthread_cond_destroy(&job.changed);
     pthread_mutex_destroy(&job.lock);
     close(job.part_fd);

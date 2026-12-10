@@ -33,7 +33,12 @@ C11, no dependencies beyond libc and the curl command; the Ingot decoder comes f
     tswarm manifest build <dir> --licence SPDX -o M --ingot       # X.ingot next to X becomes X's Ingot form
 
 `get` looks the file up on the DHT and `seed` announces it there (every 30 minutes) unless `--no-dht` is given;
-state (`dht.dat`, `bad_roots`) lives in `~/.tensorswarm/` (`--state-dir`).
+state (`dht.dat`, `bad_roots`, `upload_month`) lives in `~/.tensorswarm/` (`--state-dir`).
+
+After a verified download, `get` seeds what it fetched until it has uploaded it once (`--seed-ratio 1.0`), then
+exits; `--no-seed` exits at once. Caps, for `get` and `seed`: `--max-upload-rate R`, `--max-download-rate R`,
+`--monthly-upload SIZE`, `--seed-hours A-B`, `--max-connections N` (40), `--max-connections-per-ip N` (4),
+`--upload-slots N` (4, plus one optimistic), `--max-seeded-files N` (256); sizes as `500K`, `2M`, `1G`.
 
 Every piece is checked against the file's Merkle root before it is written, and the whole file against the
 publisher's sha256 before it is moved into place.

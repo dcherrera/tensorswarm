@@ -13,7 +13,7 @@ rm -rf "$OUT"; mkdir -p "$OUT"
 for run in original ingot; do
     extra=""; [ "$run" = original ] && extra="--no-ingot"
     start=$(date +%s)
-    /usr/bin/time -v build/tswarm get "tswarm:m/$ID?p=$PEER" -o "$OUT/$run" --no-dht --state-dir "$OUT/state" $extra \
+    /usr/bin/time -v build/tswarm get "tswarm:m/$ID?p=$PEER" -o "$OUT/$run" --no-dht --no-seed --state-dir "$OUT/state" $extra \
         > "$OUT/$run.log" 2>&1
     echo "$run: exit $? in $(( $(date +%s) - start )) s, $(grep 'Maximum resident' "$OUT/$run.log")"
     (cd "$OUT/$run" && sha256sum * | sort -k2) > "$OUT/$run.sha256"

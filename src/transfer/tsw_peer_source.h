@@ -18,6 +18,7 @@
 #include <stdint.h>
 
 #include "../net/tsw_tcp_socket.h"
+#include "tsw_rate_limiter.h"
 #include "../wire/tsw_extended_handshake.h"
 
 typedef struct {
@@ -29,11 +30,15 @@ typedef struct {
     uint64_t               piece_count;
     uint32_t               queue_depth;
     int                    unchoked;
+    tsw_rate_limiter      *download_limiter;  /* shared download cap, NULL: none */
+    int64_t                next_keepalive_ms;
     char                   endpoint[128];
 } tsw_peer_source;
 
 /**
- * Connects, handshakes with `key` (lookup key or truncated v2 infohash), waits for record, bitfield and unchoke.
+ * Connects, handshakes with `key` (lookup key or truncated v2 infohash), says interested, and reads the opening
+ * messages (record, bitfield, unchoke) for up to a few seconds. A peer that keeps us choked is still opened
+ * (source->unchoked = 0): its upload slots may free up later.
  * @param piece_count pieces in the file (from its size). @return 0, or -1 with a reason on stderr.
  */
 int  tsw_peer_source_open(tsw_peer_source *source, const char *endpoint, const uint8_t key[20], uint64_t piece_count);
@@ -42,7 +47,11 @@ void tsw_peer_source_close(tsw_peer_source *source);
 /** Fetches `count` piece-layer hashes (unverified) into layer. @return 0, or -1. */
 int tsw_peer_source_fetch_piece_layer(tsw_peer_source *source, const uint8_t root[32], uint64_t count, uint8_t *layer);
 
-/** Fetches a whole piece (unverified). @return 0, -1 transfer error, -2 the peer does not have it. */
+/** Fetches a whole piece (unverified). @return 0, -1 transfer error, -2 the peer does not have it, -3 choked. */
 int tsw_peer_source_fetch_piece(tsw_peer_source *source, uint32_t piece_index, uint8_t *buffer, size_t piece_bytes);
+
+/** Reads messages (sending keep-alives) until the peer unchokes us. @return 0 unchoked, 1 still choked after
+ *  timeout_ms, -1 on error. */
+int tsw_peer_source_wait_unchoked(tsw_peer_source *source, int timeout_ms);
 
 #endif

@@ -34,6 +34,7 @@ typedef struct {
     const char  *web_protocols;       /* curl --proto, default "=https" */
     int          web_streams;         /* parallel ranges per web seed (0: TSW_FETCH_DEFAULT_WEB_STREAMS) */
     const char  *bad_roots_path;      /* claimed roots that failed a check (spec §6.2); NULL: not kept */
+    uint64_t     download_rate;       /* bytes/s over all sources, 0: unlimited (spec §9) */
     /* optional: every verified piece, in file order, as the final hash reads it (the Ingot decoder); non-zero stops */
     int        (*verified_prefix)(void *context, const uint8_t *bytes, size_t length);
     void        *verified_prefix_context;

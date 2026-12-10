@@ -20,6 +20,7 @@
 #include "../transfer/tsw_fetch.h"
 #include "../transfer/tsw_manifest_fetch.h"
 #include "../transfer/tsw_seeder.h"
+#include "tswarm_seed_options.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -30,8 +31,6 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define MODEL_DEFAULT_PORT     6881
-#define MODEL_MAX_CONNECTIONS  40
 #define MODEL_MAX_ENDPOINTS    64
 #define MODEL_MAX_WEB          (TSW_MANIFEST_MAX_WEB + 2)
 #define HF_RESOLVE_BASE        "https://huggingface.co"
@@ -98,14 +97,14 @@ static void raise_open_file_limit(void) {
     }
 }
 
-static int load_seed_manifests(int argc, char **argv, seed_state *state, long *port, tswarm_dht_options *dht) {
+static int load_seed_manifests(int argc, char **argv, seed_state *state, tswarm_seed_options *seed, tswarm_dht_options *dht) {
     for (int i = 3; i < argc; i++) {
         int dht_option = tswarm_dht_parse_option(argc, argv, &i, dht);
-        if (dht_option < 0) return -1;
-        if (dht_option == 1) continue;
+        int seed_option = dht_option == 0 ? tswarm_seed_parse_option(argc, argv, &i, seed) : 0;
+        if (dht_option < 0 || seed_option < 0) return -1;
+        if (dht_option == 1 || seed_option == 1) continue;
         if (i + 1 >= argc) return -1;
-        if (strcmp(argv[i], "--listen") == 0) *port = strtol(argv[++i], NULL, 10);
-        else if (strcmp(argv[i], "--manifest") == 0 && state->manifest_count < TSW_SEEDER_MAX_MANIFESTS) {
+        if (strcmp(argv[i], "--manifest") == 0 && state->manifest_count < TSW_SEEDER_MAX_MANIFESTS) {
             tsw_manifest manifest;
             uint8_t *bytes;
             size_t length;
@@ -118,49 +117,66 @@ static int load_seed_manifests(int argc, char **argv, seed_state *state, long *p
             return -1;
         }
     }
-    return state->manifest_count > 0 && *port > 0 && *port <= 65535 ? 0 : -1;
+    return state->manifest_count > 0 ? 0 : -1;
 }
 
-static void announce_seed_set(tswarm_dht_options *dht, const seed_state *state, uint16_t port) {
-    tswarm_dht_announce_list *list = calloc(1, sizeof *list);
-    if (!list) return;
+static void free_seed_state(seed_state *state) {
+    for (size_t i = 0; i < state->file_count; i++) tsw_served_file_close(&state->files[i]);
+    for (size_t i = 0; i < state->manifest_count; i++) free(state->manifests[i].bytes);
+    free(state->files);
+    memset(state, 0, sizeof *state);
+}
+
+static int serve_seed_state(seed_state *state, tswarm_seed_options *seed, tswarm_dht_options *dht, int stop_when_ratio_met) {
     for (size_t i = 0; i < state->manifest_count; i++) {
-        memcpy(list->keys[list->count], state->manifests[i].lookup_key, 20);
-        snprintf(list->labels[list->count++], sizeof list->labels[0], "K_man");
+        char hex[65];
+        tsw_hex_encode(state->manifests[i].id, 32, hex);
+        printf("manifest %s\n", hex);
     }
-    for (size_t i = 0; i < state->file_count; i++) tswarm_dht_add_file_keys(list, &state->files[i].record);
-    if (tswarm_dht_start_announcer(dht, list, port) != 0)
-        fprintf(stderr, "tswarm: DHT unavailable; seeding to peers that know this address only\n");
-    free(list);
+    tsw_seed_set set = { state->files, state->file_count, state->manifests, state->manifest_count };
+    return tswarm_seed_serve(seed, dht, &set, stop_when_ratio_met);
 }
 
 int tswarm_seed_model_command(int argc, char **argv) {
     seed_state state;
     memset(&state, 0, sizeof state);
-    long port = MODEL_DEFAULT_PORT;
+    tswarm_seed_options seed;
+    tswarm_seed_options_init(&seed);
     tswarm_dht_options dht;
     tswarm_dht_options_init(&dht);
     raise_open_file_limit();
-    int loaded = load_seed_manifests(argc, argv, &state, &port, &dht);
-    if (loaded == -1) fprintf(stderr, "usage: tswarm seed <dir> --manifest M... [--listen PORT] [DHT options]\n");
-    if (loaded != 0) return loaded == -1 ? 2 : 1;
-    int listen_fd = tsw_tcp_listen((uint16_t)port);
-    if (listen_fd < 0) {
-        fprintf(stderr, "tswarm: cannot listen on port %ld\n", port);
-        return 1;
+    int loaded = load_seed_manifests(argc, argv, &state, &seed, &dht);
+    if (loaded == -1) fprintf(stderr, "usage: tswarm seed <dir> --manifest M... [seeding options] [DHT options]\n");
+    if (loaded != 0) {
+        free_seed_state(&state);
+        return loaded == -1 ? 2 : 1;
     }
-    for (size_t i = 0; i < state.manifest_count; i++) {
-        char hex[65];
-        tsw_hex_encode(state.manifests[i].id, 32, hex);
-        printf("manifest %s\n", hex);
+    int result = serve_seed_state(&state, &seed, &dht, seed.caps.ratio > 0);
+    free_seed_state(&state);
+    return result;
+}
+
+/* After a verified model download: seed its files (and the manifest) until the ratio target (spec §9). */
+static int seed_downloaded_model(const tsw_manifest *manifest, const char *dir, tswarm_seed_options *seed, tswarm_dht_options *dht) {
+    if (!seed->ratio_given) seed->caps.ratio = TSW_SEED_DEFAULT_GET_RATIO;
+    if (seed->caps.ratio <= 0) {
+        fprintf(stderr, "tswarm: get seeds until a ratio; use --no-seed to skip seeding\n");
+        return -1;
     }
-    printf("seeding %zu files on port %ld\n", state.file_count, port);
-    fflush(stdout);
-    if (dht.enabled) announce_seed_set(&dht, &state, (uint16_t)port);
-    tsw_seed_set set = { state.files, state.file_count, state.manifests, state.manifest_count };
-    tsw_seeder_run(&set, listen_fd, MODEL_MAX_CONNECTIONS);
-    fprintf(stderr, "tswarm: accept failed; seeding stopped\n");
-    return 1;
+    seed_state state;
+    memset(&state, 0, sizeof state);
+    tsw_byte_buffer bytes;
+    tsw_byte_buffer_init(&bytes);
+    char error[256];
+    if (tsw_manifest_encode(manifest, &bytes, error, sizeof error) != 0 || bytes.out_of_memory) {
+        fprintf(stderr, "tswarm: cannot re-encode the manifest for seeding: %s\n", error);
+        tsw_byte_buffer_free(&bytes);
+        return -1;
+    }
+    tsw_served_manifest_set(&state.manifests[state.manifest_count++], bytes.bytes, bytes.length);
+    int result = add_manifest_files(&state, dir, manifest) == 0 ? serve_seed_state(&state, seed, dht, 1) : 1;
+    free_seed_state(&state);
+    return result == 0 ? 0 : -1;
 }
 
 /* ---- get ---- */
@@ -180,6 +196,7 @@ typedef struct {
     char                endpoints[MODEL_MAX_ENDPOINTS][128];   /* link + --peer + manifest swarm */
     int                 endpoint_count;
     tswarm_dht_options  dht;
+    tswarm_seed_options seed;
     tswarm_dht_session *session;
 } model_get;
 
@@ -215,8 +232,9 @@ static int parse_get_options(int argc, char **argv, model_get *get) {
     }
     for (; i < argc; i++) {
         int dht_option = tswarm_dht_parse_option(argc, argv, &i, &get->dht);
-        if (dht_option < 0) return -1;
-        if (dht_option == 1) continue;
+        int seed_option = dht_option == 0 ? tswarm_seed_parse_option(argc, argv, &i, &get->seed) : 0;
+        if (dht_option < 0 || seed_option < 0) return -1;
+        if (dht_option == 1 || seed_option == 1) continue;
         if (strcmp(argv[i], "--no-hf-web") == 0 || strcmp(argv[i], "--no-ingot") == 0 || strcmp(argv[i], "--keep-ingot") == 0) {
             if (argv[i][5] == 'h') get->no_hf_web = 1;
             else if (argv[i][2] == 'n') get->no_ingot = 1;
@@ -335,7 +353,7 @@ static int fetch_record(model_get *get, const tsw_file_record *record, int has_r
     tsw_fetch_request request = { .output_path = path, .size = record->size, .have_root = has_root,
                                   .peer_endpoints = peers, .peer_count = count, .web_urls = webs->pointers,
                                   .web_count = webs->count, .web_protocols = get->web_protocols,
-                                  .web_streams = get->web_streams,
+                                  .web_streams = get->web_streams, .download_rate = get->seed.caps.download_rate,
                                   .verified_prefix = decoder ? tsw_ingot_decoder_feed : NULL, .verified_prefix_context = decoder };
     memcpy(request.sha256, record->sha256, 32);
     memcpy(request.root, record->pieces_root, 32);
@@ -445,9 +463,10 @@ int tswarm_get_model_command(int argc, char **argv) {
     model_get *get = calloc(1, sizeof *get);
     if (!get) return 1;
     tswarm_dht_options_init(&get->dht);
+    tswarm_seed_options_init(&get->seed);
     if (parse_get_options(argc, argv, get) != 0) {
         fprintf(stderr, "usage: tswarm get tswarm:m/<id> | --manifest-file M  -o DIR [--peer HOST:PORT]...\n"
-                        "                  [--no-hf-web] [--web-streams N] [DHT options]\n");
+                        "                  [--no-hf-web] [--web-streams N] [seeding options] [DHT options]\n");
         free(get);
         return 2;
     }
@@ -460,6 +479,9 @@ int tswarm_get_model_command(int argc, char **argv) {
         tswarm_manifest_print_header(&manifest, id, length);
         fflush(stdout);
         result = fetch_all_files(get, &manifest);
+        tswarm_dht_session_close(get->session);
+        get->session = NULL;
+        if (result == 0 && !get->seed.no_seed) result = seed_downloaded_model(&manifest, get->output_dir, &get->seed, &get->dht);
         tsw_manifest_free(&manifest);
     }
     tswarm_dht_session_close(get->session);
