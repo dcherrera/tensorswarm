@@ -89,51 +89,88 @@ static void print_lookup(const char *what, int peers, const tsw_dht_lookup_summa
            summary->responses, summary->checked_responses, (long long)summary->elapsed_ms);
 }
 
+struct tswarm_dht_session {
+    tsw_dht_runner     *runner;
+    tsw_dht_found_peer *found;
+};
+
+tswarm_dht_session *tswarm_dht_session_open(tswarm_dht_options *options) {
+    tswarm_dht_session *session = calloc(1, sizeof *session);
+    if (!session) return NULL;
+    session->runner = open_runner(options, 0, 1);
+    session->found = malloc(DHT_MAX_FOUND * sizeof *session->found);
+    if (!session->runner || !session->found) {
+        tswarm_dht_session_close(session);
+        return NULL;
+    }
+    printf("dht: %d nodes in the routing table\n", tsw_dht_runner_wait_ready(session->runner, DHT_READY_NODES, DHT_READY_TIMEOUT_MS));
+    fflush(stdout);
+    return session;
+}
+
+int tswarm_dht_session_find(tswarm_dht_session *session, const uint8_t key[20], const char *label, char (*endpoints)[128],
+                            int count, int max) {
+    tsw_dht_lookup_summary summary;
+    int got = tsw_dht_runner_lookup(session->runner, key, 0, session->found, DHT_MAX_FOUND, DHT_LOOKUP_TIMEOUT_MS, &summary);
+    print_lookup(label, got, &summary);
+    fflush(stdout);
+    return append_endpoints(session->found, got, endpoints, count, max);
+}
+
+void tswarm_dht_session_close(tswarm_dht_session *session) {
+    if (!session) return;
+    if (session->runner) {
+        tsw_dht_stats stats;
+        tsw_dht_runner_stats(session->runner, &stats);
+        printf("dht: traffic %llu packets / %llu bytes out, %llu packets / %llu bytes in\n", (unsigned long long)stats.packets_out,
+               (unsigned long long)stats.bytes_out, (unsigned long long)stats.packets_in, (unsigned long long)stats.bytes_in);
+        fflush(stdout);
+        tsw_dht_runner_stop(session->runner);
+    }
+    free(session->found);
+    free(session);
+}
+
 int tswarm_dht_find_peers(tswarm_dht_options *options, const tsw_file_record *record, int have_root,
                           char (*endpoints)[128], int count, int max) {
-    tsw_dht_runner *runner = open_runner(options, 0, 1);
-    if (!runner) return count;
-    int nodes = tsw_dht_runner_wait_ready(runner, DHT_READY_NODES, DHT_READY_TIMEOUT_MS);
-    printf("dht: %d nodes in the routing table\n", nodes);
-    tsw_dht_found_peer *found = malloc(DHT_MAX_FOUND * sizeof *found);
+    tswarm_dht_session *session = tswarm_dht_session_open(options);
+    if (!session) return count;
     uint8_t keys[2][32];
     tsw_file_record_lookup_key(record->sha256, keys[0]);
     if (have_root) tsw_file_record_infohash_v2(record, keys[1]);
-    for (int k = 0; found && k < (have_root ? 2 : 1); k++) {
-        tsw_dht_lookup_summary summary;
-        int got = tsw_dht_runner_lookup(runner, keys[k], 0, found, DHT_MAX_FOUND, DHT_LOOKUP_TIMEOUT_MS, &summary);
-        print_lookup(k == 0 ? "K_file" : "K_v2", got, &summary);
-        count = append_endpoints(found, got, endpoints, count, max);
-    }
-    tsw_dht_stats stats;
-    tsw_dht_runner_stats(runner, &stats);
-    printf("dht: traffic %llu packets / %llu bytes out, %llu packets / %llu bytes in\n", (unsigned long long)stats.packets_out,
-           (unsigned long long)stats.bytes_out, (unsigned long long)stats.packets_in, (unsigned long long)stats.bytes_in);
-    fflush(stdout);
-    free(found);
-    tsw_dht_runner_stop(runner);
+    for (int k = 0; k < (have_root ? 2 : 1); k++)
+        count = tswarm_dht_session_find(session, keys[k], k == 0 ? "K_file" : "K_v2", endpoints, count, max);
+    tswarm_dht_session_close(session);
     return count;
 }
 
+void tswarm_dht_add_file_keys(tswarm_dht_announce_list *list, const tsw_file_record *record) {
+    uint8_t infohash[32];
+    if (list->count + 2 > TSWARM_DHT_MAX_ANNOUNCE) return;
+    tsw_file_record_lookup_key(record->sha256, list->keys[list->count]);
+    snprintf(list->labels[list->count++], sizeof list->labels[0], "K_file");
+    tsw_file_record_infohash_v2(record, infohash);
+    memcpy(list->keys[list->count], infohash, 20);
+    snprintf(list->labels[list->count++], sizeof list->labels[0], "K_v2");
+}
+
 typedef struct {
-    tsw_dht_runner *runner;
-    tsw_file_record record;
-    uint16_t        port;
+    tsw_dht_runner           *runner;
+    tswarm_dht_announce_list  list;
+    uint16_t                  port;
 } announcer;
 
 static void *announcer_thread(void *argument) {
     announcer *state = argument;
     tsw_dht_found_peer *found = malloc(DHT_MAX_FOUND * sizeof *found);
-    uint8_t keys[2][32];
-    tsw_file_record_lookup_key(state->record.sha256, keys[0]);
-    tsw_file_record_infohash_v2(&state->record, keys[1]);
     if (!found) return NULL;
     tsw_dht_runner_wait_ready(state->runner, DHT_READY_NODES, DHT_READY_TIMEOUT_MS);
-    for (;;) {
-        for (int k = 0; k < 2; k++) {
+    for (;;) {   /* one key after another: the lookups spread over the 30 minutes on their own */
+        for (int k = 0; k < state->list.count; k++) {
             tsw_dht_lookup_summary summary;
-            int got = tsw_dht_runner_lookup(state->runner, keys[k], state->port, found, DHT_MAX_FOUND, DHT_LOOKUP_TIMEOUT_MS, &summary);
-            printf("dht: announced %s to %d nodes (%d queries, %d other holders, %lld ms)\n", k == 0 ? "K_file" : "K_v2",
+            int got = tsw_dht_runner_lookup(state->runner, state->list.keys[k], state->port, found, DHT_MAX_FOUND,
+                                            DHT_LOOKUP_TIMEOUT_MS, &summary);
+            printf("dht: announced %s to %d nodes (%d queries, %d other holders, %lld ms)\n", state->list.labels[k],
                    summary.announces, summary.queries, got, (long long)summary.elapsed_ms);
             fflush(stdout);
         }
@@ -142,11 +179,11 @@ static void *announcer_thread(void *argument) {
     }
 }
 
-int tswarm_dht_start_announcer(tswarm_dht_options *options, const tsw_file_record *record, uint16_t port) {
+int tswarm_dht_start_announcer(tswarm_dht_options *options, const tswarm_dht_announce_list *list, uint16_t port) {
     announcer *state = malloc(sizeof *state);
     if (!state) return -1;
     state->runner = open_runner(options, port, 0);
-    state->record = *record;
+    state->list = *list;
     state->port = port;
     pthread_t thread;
     if (!state->runner || pthread_create(&thread, NULL, announcer_thread, state) != 0) {

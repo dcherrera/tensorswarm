@@ -16,6 +16,9 @@
 #include "../transfer/tsw_seeder.h"
 #include "tswarm_dht_commands.h"
 #include "tswarm_manifest_commands.h"
+#include "tswarm_model_commands.h"
+#include "../manifest/tsw_link.h"
+#include "../transfer/tsw_peer_source.h"
 
 #include <signal.h>
 #include <stdio.h>
@@ -30,7 +33,9 @@ static int print_usage(void) {
     fprintf(stderr,
             "usage: tswarm record <file>\n"
             "       tswarm seed <file> [--listen PORT] [DHT options]\n"
-            "       tswarm get <sha256> --size N -o PATH [--root HEX] [--peer HOST:PORT]... [--web URL]...\n"
+            "       tswarm get <sha256 | tswarm:f/... | magnet:?...> --size N -o PATH [--root HEX] [--peer HOST:PORT]... [--web URL]...\n"
+            "       tswarm get tswarm:m/<id> | --manifest-file M  -o DIR [--peer HOST:PORT]... [--no-hf-web]\n"
+            "       tswarm seed <dir> --manifest M... [--listen PORT]\n"
             "                  [--web-streams N] [--web-protocols CURL_PROTO] [DHT options]\n"
             "       tswarm dht lookup | node ...\n"
             "       tswarm manifest build | from-hf | show ...\n"
@@ -85,18 +90,62 @@ static int run_seed_command(int argc, char **argv) {
     print_record(&served.record);
     printf("seeding on port %ld\n", port);
     fflush(stdout);
-    if (dht.enabled && tswarm_dht_start_announcer(&dht, &served.record, (uint16_t)port) != 0)
+    tswarm_dht_announce_list *announce = dht.enabled ? calloc(1, sizeof *announce) : NULL;
+    if (announce) tswarm_dht_add_file_keys(announce, &served.record);
+    if (dht.enabled && (!announce || tswarm_dht_start_announcer(&dht, announce, (uint16_t)port) != 0))
         fprintf(stderr, "tswarm: DHT unavailable; seeding to peers that know this address only\n");
-    tsw_seeder_run(&served, listen_fd, CLI_MAX_CONNECTIONS);
+    free(announce);
+    tsw_seed_set set = { &served, 1, NULL, 0 };
+    tsw_seeder_run(&set, listen_fd, CLI_MAX_CONNECTIONS);
     fprintf(stderr, "tswarm: accept failed; seeding stopped\n");
     tsw_served_file_close(&served);
     return 1;
 }
 
+static tsw_link first_link;   /* tswarm:f/ or magnet link given instead of a sha256 */
+
+/* argv[2]: a sha256, a tswarm:f/ link or a magnet link. @return 0, or -1. */
+static int apply_first_argument(const char *text, tsw_fetch_request *request, const char **peers, const char **webs) {
+    if (strncmp(text, "tswarm:", 7) != 0 && strncmp(text, "magnet:", 7) != 0) return tsw_hex_decode(text, request->sha256, 32);
+    if (tsw_link_parse(text, &first_link) != 0 || (first_link.kind != TSW_LINK_FILE && first_link.kind != TSW_LINK_MAGNET)) return -1;
+    if (first_link.kind == TSW_LINK_FILE) memcpy(request->sha256, first_link.hash, 32);
+    if (first_link.has_size) request->size = first_link.size;
+    if (first_link.has_root) {
+        memcpy(request->root, first_link.root, 32);
+        request->have_root = 1;
+    }
+    for (int i = 0; i < first_link.peer_count; i++) peers[request->peer_count++] = first_link.peers[i];
+    for (int i = 0; i < first_link.web_count; i++) webs[request->web_count++] = first_link.web[i];
+    return 0;
+}
+
+/* Magnet: the infohash commits to sha256, size and root, so the first peer whose record hashes to it anchors all
+ * three. @return 0 with request->sha256/root set, or -1. */
+static int resolve_magnet_record(tsw_fetch_request *request) {
+    tsw_file_record probe = { .size = request->size };
+    uint64_t piece_count = tsw_file_record_piece_count(&probe);
+    for (int i = 0; i < request->peer_count; i++) {
+        tsw_peer_source source;
+        uint8_t infohash[32];
+        int opened = tsw_peer_source_open(&source, request->peer_endpoints[i], first_link.hash, piece_count) == 0;
+        int matches = opened && source.remote.has_record && source.remote.record.size == request->size &&
+                      tsw_file_record_infohash_v2(&source.remote.record, infohash) == 0 && memcmp(infohash, first_link.hash, 32) == 0;
+        if (matches) {
+            memcpy(request->sha256, source.remote.record.sha256, 32);
+            memcpy(request->root, source.remote.record.pieces_root, 32);
+            request->have_root = 1;
+        }
+        tsw_peer_source_close(&source);
+        if (matches) return 0;
+    }
+    fprintf(stderr, "tswarm: no peer told a record matching the magnet's infohash\n");
+    return -1;
+}
+
 /* Parses get's options into request. @return 0, or -1 on a usage error. */
 static int parse_get_options(int argc, char **argv, tsw_fetch_request *request, const char **peers, const char **webs,
                              tswarm_dht_options *dht) {
-    if (tsw_hex_decode(argv[2], request->sha256, 32) != 0) return -1;
+    if (apply_first_argument(argv[2], request, peers, webs) != 0) return -1;
     for (int i = 3; i < argc; i++) {
         int dht_option = tswarm_dht_parse_option(argc, argv, &i, dht);
         if (dht_option < 0) return -1;
@@ -134,7 +183,18 @@ static int run_get_command(int argc, char **argv) {
     request.web_urls = webs;
     if (parse_get_options(argc, argv, &request, peers, webs, &dht) != 0) return print_usage();
     if (tswarm_dht_state_file(&dht, "bad_roots", bad_roots_path, sizeof bad_roots_path) == 0) request.bad_roots_path = bad_roots_path;
-    if (dht.enabled) {   /* peers given by address first, then holders found through the DHT */
+    if (strncmp(argv[2], "magnet:", 7) == 0) {
+        tswarm_dht_session *session = dht.enabled ? tswarm_dht_session_open(&dht) : NULL;
+        if (session) {   /* a magnet names only K_v2 */
+            int count = 0;
+            for (; count < request.peer_count; count++) snprintf(endpoints[count], sizeof endpoints[0], "%s", peers[count]);
+            count = tswarm_dht_session_find(session, first_link.hash, "K_v2", endpoints, count, CLI_MAX_SOURCES);
+            for (int i = 0; i < count; i++) peers[i] = endpoints[i];
+            request.peer_count = count;
+            tswarm_dht_session_close(session);
+        }
+        if (resolve_magnet_record(&request) != 0) return 1;
+    } else if (dht.enabled) {   /* peers given by address first, then holders found through the DHT */
         tsw_file_record record = { .size = request.size };
         memcpy(record.sha256, request.sha256, 32);
         memcpy(record.pieces_root, request.root, 32);
@@ -153,11 +213,20 @@ static int run_get_command(int argc, char **argv) {
     return result == 0 ? 0 : 1;
 }
 
+static int has_argument(int argc, char **argv, const char *name) {
+    for (int i = 2; i < argc; i++)
+        if (strcmp(argv[i], name) == 0) return 1;
+    return 0;
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     if (argc == 3 && strcmp(argv[1], "record") == 0) return run_record_command(argv[2]);
-    if (argc >= 3 && strcmp(argv[1], "seed") == 0) return run_seed_command(argc, argv);
-    if (argc >= 3 && strcmp(argv[1], "get") == 0) return run_get_command(argc, argv);
+    if (argc >= 3 && strcmp(argv[1], "seed") == 0)
+        return has_argument(argc, argv, "--manifest") ? tswarm_seed_model_command(argc, argv) : run_seed_command(argc, argv);
+    if (argc >= 3 && strcmp(argv[1], "get") == 0)
+        return strncmp(argv[2], "tswarm:m/", 9) == 0 || has_argument(argc, argv, "--manifest-file") ? tswarm_get_model_command(argc, argv)
+                                                                                         : run_get_command(argc, argv);
     if (argc >= 2 && strcmp(argv[1], "dht") == 0) return tswarm_dht_command(argc, argv);
     if (argc >= 2 && strcmp(argv[1], "manifest") == 0) return tswarm_manifest_command(argc, argv);
     return print_usage();

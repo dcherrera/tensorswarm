@@ -4,7 +4,7 @@
  * @file tsw_test_flip_proxy.c
  * @brief Test tool, not part of the product: a TCP proxy between a downloader and a real seeder that flips one
  *        byte inside the Nth `piece` message's block data (seeder -> downloader), to prove a bad peer is caught.
- *        Usage: tsw_test_flip_proxy <listen_port> <seeder_port> <piece_message_number> [delay_ms]
+ *        Usage: tsw_test_flip_proxy <listen_port> <seeder_port> <piece_message_number | -1> [delay_ms]
  *        piece_message_number 0 relays without flipping; delay_ms slows every piece message (kill-resume test).
  *
  * @status None
@@ -25,7 +25,7 @@
 typedef struct {
     int  from_fd;
     int  to_fd;
-    long flip_at_piece;    /* 0: plain relay */
+    long flip_at_piece;    /* 0: plain relay; -1: corrupt tsw_get replies (extended messages) */
     long delay_ms;         /* sleep before relaying each piece message */
 } relay_direction;
 
@@ -49,6 +49,10 @@ static void relay_flipping(relay_direction *direction) {
     while (tsw_tcp_receive_exact(direction->from_fd, header, 4, 120000) == 0) {
         uint32_t length = ((uint32_t)header[0] << 24) | ((uint32_t)header[1] << 16) | ((uint32_t)header[2] << 8) | header[3];
         if (length > sizeof body || (length && tsw_tcp_receive_exact(direction->from_fd, body, length, 60000) != 0)) break;
+        if (direction->flip_at_piece < 0 && length > 120 && body[0] == 20 && body[1] != 0) {   /* tsw_get reply data */
+            body[length - 100] ^= 0x01;
+            fprintf(stderr, "flip_proxy: flipped one byte in an extended message\n");
+        }
         if (length > 9 + 100 && body[0] == 7 && ++piece_messages == direction->flip_at_piece) {
             body[9 + 100] ^= 0x01;
             fprintf(stderr, "flip_proxy: flipped one byte in piece message %ld\n", piece_messages);

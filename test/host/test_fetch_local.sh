@@ -14,6 +14,7 @@ FLIP_PORT=$((BASE + 1))
 SLOW_PORT=$((BASE + 2))
 IMPOSTOR_SEED_PORT=$((BASE + 3))
 IMPOSTOR_PORT=$((BASE + 4))
+EARLY_FLIP_PORT=$((BASE + 5))
 failures=0
 checks=0
 pids=""
@@ -38,6 +39,7 @@ WEB="file://$SOURCE"
 "$TSWARM" seed "$SOURCE" --listen "$SEED_PORT" --no-dht > "$WORK/seed.log" 2>&1 & pids="$pids $!"
 "$PROXY" "$FLIP_PORT" "$SEED_PORT" 300 > "$WORK/proxy.log" 2>&1 & pids="$pids $!"
 "$PROXY" "$SLOW_PORT" "$SEED_PORT" 0 4 > "$WORK/slow_proxy.log" 2>&1 & pids="$pids $!"
+"$PROXY" "$EARLY_FLIP_PORT" "$SEED_PORT" 2 > "$WORK/early_proxy.log" 2>&1 & pids="$pids $!"   # flips before a fast web seed can finish
 sleep 2
 
 get() {   # get <name> <args...>: runs tswarm get, output to $WORK/<name>.out, log to $WORK/<name>.log
@@ -68,7 +70,7 @@ get flipped --peer 127.0.0.1:$SEED_PORT --root "$ROOT"
 check "resume after the bad peer: verified file" same_as_source "$WORK/flipped.out"
 check "resume after the bad peer: earlier pieces reused" sh -c "! grep -q ' 0 pieces reused' '$WORK/flipped.log'"
 
-get flipped_web --peer 127.0.0.1:$FLIP_PORT --web "$WEB"
+get flipped_web --peer 127.0.0.1:$EARLY_FLIP_PORT --web "$WEB"
 check "flipping peer + web: verified file" same_as_source "$WORK/flipped_web.out"
 check "flipping peer + web: one source dropped" log_has flipped_web "1 sources dropped"
 

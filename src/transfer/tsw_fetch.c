@@ -446,7 +446,7 @@ int tsw_fetch_run(const tsw_fetch_request *request, tsw_fetch_report *report) {
     snprintf(job.state_path, sizeof job.state_path, "%s.part.state", request->output_path);
     job.piece_state = calloc((size_t)job.piece_count, 1);
     job.resume_done = calloc((size_t)job.piece_count, 1);
-    job.part_fd = open(job.part_path, O_RDWR | O_CREAT, 0644);
+    job.part_fd = open(job.part_path, O_RDWR | O_CREAT | O_NOFOLLOW, 0644);
     if (!job.piece_state || !job.resume_done || job.part_fd < 0 || ftruncate(job.part_fd, (off_t)request->size) != 0) {
         fprintf(stderr, "tswarm: cannot create %s\n", job.part_path);
         if (job.part_fd >= 0) close(job.part_fd);

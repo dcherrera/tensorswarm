@@ -25,6 +25,9 @@ C11, no dependencies beyond libc and the curl command. Runs on x86-64-v2 (no AVX
     tswarm manifest from-hf <org/name> [REV] [--local DIR] -o M   # manifest of a Hugging Face repo
     tswarm manifest build <dir> --licence SPDX -o M               # manifest of a local model directory
     tswarm manifest show M                                        # id, link, licence, files
+    tswarm seed <dir> --manifest M --listen 6881                  # serve a model and its manifest
+    tswarm get tswarm:m/<id> -o DIR                               # a whole model: manifest from peers, then every file
+    tswarm get --manifest-file M -o DIR                           # the same, with the manifest at hand
 
 `get` looks the file up on the DHT and `seed` announces it there (every 30 minutes) unless `--no-dht` is given;
 state (`dht.dat`, `bad_roots`) lives in `~/.tensorswarm/` (`--state-dir`).

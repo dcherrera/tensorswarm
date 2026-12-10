@@ -19,10 +19,11 @@ const char *const tsw_fuzz_seeds[] = {
     "\x00\x00\x00\x0d\x06\x00\x00\x00\x01\x00\x00\x40\x00\x00\x00\x40\x00",
     "\x00\x00\x00\x04\x14\x00" "de",
     "d1:md11:ut_metadatai2ee4:reqqi250e3:tswd4:root2:ab6:sha2562:cd4:sizei5eee",
+    "d1:md7:tsw_geti1ee4:reqqi0e3:tswd9:manifestsl32:0123456789012345678901234567890132:abcdefghijabcdefghijabcdefghij01ee1:v4:test" "e",
     "\x13" "BitTorrent protocol" "\x00\x00\x00\x00\x00\x10\x00\x00" "aaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbb",
 };
-const size_t tsw_fuzz_seed_lengths[] = { 18, 17, 8, 73, 68 };
-const size_t tsw_fuzz_seed_count = 5;
+const size_t tsw_fuzz_seed_lengths[] = { 18, 17, 8, 73, 127, 68 };
+const size_t tsw_fuzz_seed_count = 6;
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     size_t offset = 0;
