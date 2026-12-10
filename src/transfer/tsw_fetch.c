@@ -12,11 +12,13 @@
 #include "tsw_fetch.h"
 #include "tsw_fetch_resume.h"
 #include "tsw_peer_source.h"
+#include "tsw_root_blacklist.h"
 #include "tsw_webseed_source.h"
 #include "../hash/tsw_merkle.h"
 #include "../hash/tsw_sha256.h"
 #include "../record/tsw_file_record.h"
 
+#include <arpa/inet.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -185,32 +187,107 @@ static int hash_pieces_in_order(fetch_job *job, tsw_sha256_context *sha) {
     return 0;
 }
 
-/* Opens peers; drops any whose record disagrees with the request. Takes a claimed root when none was given. */
+typedef struct {
+    tsw_peer_source source;
+    const char     *endpoint;
+    const uint8_t  *key;
+    uint64_t        piece_count;
+    int             opened;
+    int             thread_started;
+} peer_open_job;
+
+static void *open_peer_thread(void *argument) {
+    peer_open_job *job = argument;
+    job->opened = tsw_peer_source_open(&job->source, job->endpoint, job->key, job->piece_count) == 0;
+    if (!job->opened) tsw_peer_source_close(&job->source);
+    return NULL;
+}
+
+/* Network of a peer for counting distinct holders: /24 (IPv4), /48 (IPv6), else the host name. */
+static void peer_network(const char *endpoint, char *network, size_t capacity) {
+    char host[256];
+    uint16_t port;
+    uint8_t ip[16];
+    network[0] = 0;
+    if (tsw_tcp_parse_endpoint(endpoint, host, sizeof host, &port) != 0) return;
+    if (inet_pton(AF_INET, host, ip) == 1) snprintf(network, capacity, "%u.%u.%u", ip[0], ip[1], ip[2]);
+    else if (inet_pton(AF_INET6, host, ip) == 1) snprintf(network, capacity, "%02x%02x:%02x%02x:%02x%02x", ip[0], ip[1], ip[2], ip[3], ip[4], ip[5]);
+    else snprintf(network, capacity, "%s", host);
+}
+
+/* Distinct networks among opened peers that claim `root`. */
+static int networks_claiming(const peer_open_job *jobs, int count, const uint8_t root[32]) {
+    char seen[FETCH_MAX_SOURCES][256];
+    int distinct = 0;
+    for (int i = 0; i < count; i++) {
+        if (!jobs[i].opened || memcmp(jobs[i].source.remote.record.pieces_root, root, 32) != 0) continue;
+        char network[256];
+        peer_network(jobs[i].endpoint, network, sizeof network);
+        int known = 0;
+        for (int s = 0; s < distinct && !known; s++) known = strcmp(seen[s], network) == 0;
+        if (!known) snprintf(seen[distinct++], sizeof seen[0], "%s", network);
+    }
+    return distinct;
+}
+
+/* Claimed root (spec §6.2): skip blacklisted roots; the root held by the most distinct networks wins. */
+static int choose_claimed_root(fetch_job *job, const peer_open_job *jobs, int count) {
+    int best = -1, best_networks = 0;
+    for (int i = 0; i < count; i++) {
+        if (!jobs[i].opened) continue;
+        const uint8_t *root = jobs[i].source.remote.record.pieces_root;
+        if (job->request->bad_roots_path && tsw_root_blacklist_contains(job->request->bad_roots_path, root)) continue;
+        int networks = networks_claiming(jobs, count, root);
+        if (networks > best_networks) best = i, best_networks = networks;
+    }
+    if (best < 0) return -1;
+    memcpy(job->root, jobs[best].source.remote.record.pieces_root, 32);
+    job->report->root_was_claimed = 1;
+    return 0;
+}
+
+/* Opens all peers at once (dead DHT peers cost one connect timeout, not one each); keeps those that agree. */
 static int open_peers(fetch_job *job, tsw_peer_source *peers, int *peer_count) {
     const tsw_fetch_request *request = job->request;
     uint8_t key[20];
     tsw_file_record_lookup_key(request->sha256, key);
-    *peer_count = 0;
-    for (int i = 0; i < request->peer_count && *peer_count < FETCH_MAX_SOURCES; i++) {
-        tsw_peer_source *peer = &peers[*peer_count];
-        if (tsw_peer_source_open(peer, request->peer_endpoints[i], key, job->piece_count) != 0) {
-            tsw_peer_source_close(peer);
-            continue;
-        }
-        const tsw_file_record *remote = &peer->remote.record;
-        int agrees = peer->remote.has_record && memcmp(remote->sha256, request->sha256, 32) == 0 && remote->size == request->size;
-        if (agrees && (request->have_root || job->report->root_was_claimed)) agrees = memcmp(remote->pieces_root, job->root, 32) == 0;
-        if (!agrees) {
-            fprintf(stderr, "tswarm: peer %s describes a different file; dropped\n", peer->endpoint);
-            tsw_peer_source_close(peer);
-            continue;
-        }
-        if (!request->have_root && !job->report->root_was_claimed) {
-            memcpy(job->root, remote->pieces_root, 32);
-            job->report->root_was_claimed = 1;
-        }
-        (*peer_count)++;
+    int count = request->peer_count < FETCH_MAX_SOURCES ? request->peer_count : FETCH_MAX_SOURCES;
+    peer_open_job *jobs = calloc((size_t)(count ? count : 1), sizeof *jobs);
+    pthread_t *threads = calloc((size_t)(count ? count : 1), sizeof *threads);
+    if (!jobs || !threads) {
+        free(jobs);
+        free(threads);
+        return -1;
     }
+    for (int i = 0; i < count; i++) {
+        jobs[i] = (peer_open_job){ .endpoint = request->peer_endpoints[i], .key = key, .piece_count = job->piece_count };
+        jobs[i].thread_started = pthread_create(&threads[i], NULL, open_peer_thread, &jobs[i]) == 0;
+        if (!jobs[i].thread_started) open_peer_thread(&jobs[i]);
+    }
+    for (int i = 0; i < count; i++) if (jobs[i].thread_started) pthread_join(threads[i], NULL);
+    for (int i = 0; i < count; i++) {
+        const tsw_file_record *remote = &jobs[i].source.remote.record;
+        if (jobs[i].opened && !(jobs[i].source.remote.has_record && memcmp(remote->sha256, request->sha256, 32) == 0 &&
+                                remote->size == request->size)) {
+            fprintf(stderr, "tswarm: peer %s describes a different file; dropped\n", jobs[i].endpoint);
+            tsw_peer_source_close(&jobs[i].source);
+            jobs[i].opened = 0;
+        }
+    }
+    if (!request->have_root) choose_claimed_root(job, jobs, count);
+    *peer_count = 0;
+    for (int i = 0; i < count; i++) {
+        if (!jobs[i].opened) continue;
+        if ((!request->have_root && !job->report->root_was_claimed) ||
+            memcmp(jobs[i].source.remote.record.pieces_root, job->root, 32) != 0) {
+            fprintf(stderr, "tswarm: peer %s describes a different file; dropped\n", jobs[i].endpoint);
+            tsw_peer_source_close(&jobs[i].source);
+            continue;
+        }
+        peers[(*peer_count)++] = jobs[i].source;
+    }
+    free(jobs);
+    free(threads);
     return 0;
 }
 
@@ -227,19 +304,27 @@ static int load_piece_layer(fetch_job *job, tsw_peer_source *peers, int peer_cou
     return -1;
 }
 
-/* Claimed root: one piece from a web seed must match it before peers are trusted (spec §6.2). */
+/* Claimed root: one piece from a web seed must match it before peers are trusted (spec §6.2).
+ * @return 0 passed or not needed, -1 mismatch (root blacklisted), -2 the web seed could not be read. */
 static int spot_check_claimed_root(fetch_job *job) {
     const tsw_fetch_request *request = job->request;
     if (!job->report->root_was_claimed || request->web_count == 0) return 0;
     uint64_t piece = job->piece_count > 1 ? job->piece_count / 2 : 0;
     size_t length = piece_bytes(job, piece);
     uint8_t *buffer = malloc(length);
-    if (!buffer) return -1;
+    if (!buffer) return -2;
     const char *protocols = request->web_protocols ? request->web_protocols : TSW_WEBSEED_DEFAULT_PROTOCOLS;
-    int ok = tsw_webseed_fetch_range(request->web_urls[0], protocols, piece * TSW_CANONICAL_PIECE_LENGTH, length, buffer) == 0 &&
-             piece_is_valid(job, piece, buffer, length);
+    if (tsw_webseed_fetch_range(request->web_urls[0], protocols, piece * TSW_CANONICAL_PIECE_LENGTH, length, buffer) != 0) {
+        free(buffer);
+        fprintf(stderr, "tswarm: web seed unreadable; the peers' root is used without a spot check\n");
+        return -2;
+    }
+    int ok = piece_is_valid(job, piece, buffer, length);
     free(buffer);
-    if (!ok) fprintf(stderr, "tswarm: the peers' root does not match the web seed (spot check); refusing it\n");
+    if (!ok) {
+        fprintf(stderr, "tswarm: the peers' root does not match the web seed (spot check); refusing it\n");
+        if (request->bad_roots_path) tsw_root_blacklist_add(request->bad_roots_path, job->root);
+    }
     return ok ? 0 : -1;
 }
 
@@ -298,7 +383,15 @@ static int prepare_verification(fetch_job *job, tsw_peer_source *peers, int *pee
         fprintf(stderr, "tswarm: no usable source\n");
         return -1;
     }
-    return spot_check_claimed_root(job);
+    if (spot_check_claimed_root(job) != -1) return 0;
+    for (int i = 0; i < *peer_count; i++) tsw_peer_source_close(&peers[i]);   /* the root was false: web seeds only */
+    *peer_count = 0;
+    job->verify_pieces = 0;
+    job->report->root_was_claimed = 0;
+    free(job->piece_layer);
+    job->piece_layer = NULL;
+    fprintf(stderr, "tswarm: continuing from web seeds only\n");
+    return 0;
 }
 
 static int finish_file(fetch_job *job, tsw_sha256_context *sha) {
@@ -306,6 +399,7 @@ static int finish_file(fetch_job *job, tsw_sha256_context *sha) {
     tsw_sha256_final(sha, digest);
     if (memcmp(digest, job->request->sha256, 32) != 0) {
         fprintf(stderr, "tswarm: the downloaded file does not match the publisher's sha256; deleted\n");
+        if (job->report->root_was_claimed && job->request->bad_roots_path) tsw_root_blacklist_add(job->request->bad_roots_path, job->root);
         unlink(job->part_path);
         unlink(job->state_path);
         return -1;

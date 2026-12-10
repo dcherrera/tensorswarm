@@ -9,11 +9,14 @@ LIB_SOURCES := src/hash/tsw_sha256.c src/hash/tsw_hex.c src/hash/tsw_merkle.c \
                src/buffer/tsw_byte_buffer.c src/bencode/tsw_bencode.c src/record/tsw_file_record.c \
                src/wire/tsw_wire_message.c src/wire/tsw_extended_handshake.c src/wire/tsw_peer_id.c \
                src/net/tsw_tcp_socket.c src/transfer/tsw_seeder.c src/transfer/tsw_peer_source.c \
-               src/transfer/tsw_webseed_source.c src/transfer/tsw_fetch_resume.c src/transfer/tsw_fetch.c
+               src/transfer/tsw_webseed_source.c src/transfer/tsw_fetch_resume.c src/transfer/tsw_fetch.c src/transfer/tsw_root_blacklist.c \
+               src/dht/tsw_dht_address.c src/dht/tsw_dht_node_id.c src/dht/tsw_dht_message.c \
+               src/dht/tsw_dht_routing_table.c src/dht/tsw_dht_lookup.c src/dht/tsw_dht_peer_store.c src/dht/tsw_dht.c \
+               src/dht/tsw_dht_state_file.c src/dht/tsw_dht_runner.c
 LIB_OBJECTS := $(LIB_SOURCES:%.c=$(BUILD)/%.o)
 LIBRARY     := $(BUILD)/libtensorswarm.a
 CLI         := $(BUILD)/tswarm
-TESTS       := $(BUILD)/test_sha256 $(BUILD)/test_merkle $(BUILD)/test_bencode $(BUILD)/test_wire
+TESTS       := $(BUILD)/test_sha256 $(BUILD)/test_merkle $(BUILD)/test_bencode $(BUILD)/test_wire $(BUILD)/test_dht $(BUILD)/test_dht_network
 
 all: $(LIBRARY) $(CLI)
 
@@ -24,7 +27,7 @@ $(BUILD)/%.o: %.c
 $(LIBRARY): $(LIB_OBJECTS)
 	ar rcs $@ $^
 
-$(CLI): $(BUILD)/src/cli/tswarm_main.o $(LIBRARY)
+$(CLI): $(BUILD)/src/cli/tswarm_main.o $(BUILD)/src/cli/tswarm_dht_commands.o $(LIBRARY)
 	$(CC) $(CFLAGS) $^ -o $@
 
 $(BUILD)/test_%: $(BUILD)/test/host/test_%.o $(LIBRARY)
@@ -36,11 +39,15 @@ $(BUILD)/test_libtorrent_roots: $(BUILD)/test/host/test_libtorrent_roots.o $(LIB
 $(BUILD)/tsw_test_flip_proxy: $(BUILD)/test/host/tsw_test_flip_proxy.o $(LIBRARY)
 	$(CC) $(CFLAGS) $^ -o $@
 
-test: $(TESTS) $(CLI) $(BUILD)/tsw_test_flip_proxy $(BUILD)/test_libtorrent_roots
+$(BUILD)/tsw_test_impersonate_proxy: $(BUILD)/test/host/tsw_test_impersonate_proxy.o $(LIBRARY)
+	$(CC) $(CFLAGS) $^ -o $@
+
+test: $(TESTS) $(CLI) $(BUILD)/tsw_test_flip_proxy $(BUILD)/tsw_test_impersonate_proxy $(BUILD)/test_libtorrent_roots
 	@set -e; for t in $(TESTS); do $$t; done
 	@$(BUILD)/test_libtorrent_roots test/reference/libtorrent
 	@sh test/host/test_merkle_reference.sh $(CLI) $(BUILD)/test_fixtures
-	@sh test/host/test_fetch_local.sh $(CLI) $(BUILD)/tsw_test_flip_proxy $(BUILD)/test_fetch
+	@sh test/host/test_fetch_local.sh $(CLI) $(BUILD)/tsw_test_flip_proxy $(BUILD)/test_fetch $(BUILD)/tsw_test_impersonate_proxy
+	@sh test/host/test_dht_local.sh $(CLI) $(BUILD)/test_dht_local
 
 clean:
 	rm -rf $(BUILD)
@@ -51,7 +58,7 @@ clean:
 # Fuzz targets: every parser of untrusted bytes, under ASan + UBSan (CODING.md, Security).
 FUZZ_FLAGS   := -std=c11 -g -O1 -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE -pthread \
                 -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
-FUZZ_TARGETS := $(BUILD)/fuzz_bencode $(BUILD)/fuzz_wire_message
+FUZZ_TARGETS := $(BUILD)/fuzz_bencode $(BUILD)/fuzz_wire_message $(BUILD)/fuzz_dht
 FUZZ_ITERATIONS ?= 200000
 
 $(BUILD)/fuzz_%: test/fuzz/fuzz_%.c test/fuzz/tsw_fuzz_driver.c $(LIB_SOURCES)

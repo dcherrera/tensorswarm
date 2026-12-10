@@ -2,9 +2,9 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file tswarm_main.c
- * @brief The `tswarm` command line: `record`, `seed`, `get`.
+ * @brief The `tswarm` command line: `record`, `seed`, `get`, `dht`.
  *
- * @status Phase 1: peers by address only (DHT in Phase 2).
+ * @status Phase 2: peers by address and through the Mainline DHT.
  * @issues None
  * @todo None
  */
@@ -14,6 +14,7 @@
 #include "../record/tsw_file_record.h"
 #include "../transfer/tsw_fetch.h"
 #include "../transfer/tsw_seeder.h"
+#include "tswarm_dht_commands.h"
 
 #include <signal.h>
 #include <stdio.h>
@@ -27,9 +28,12 @@
 static int print_usage(void) {
     fprintf(stderr,
             "usage: tswarm record <file>\n"
-            "       tswarm seed <file> [--listen PORT]\n"
+            "       tswarm seed <file> [--listen PORT] [DHT options]\n"
             "       tswarm get <sha256> --size N -o PATH [--root HEX] [--peer HOST:PORT]... [--web URL]...\n"
-            "                  [--web-streams N] [--web-protocols CURL_PROTO]\n");
+            "                  [--web-streams N] [--web-protocols CURL_PROTO] [DHT options]\n"
+            "       tswarm dht lookup | node ...\n"
+            "DHT options: --no-dht  --dht-node HOST:PORT...  --no-public-bootstrap  --state-dir DIR\n"
+            "(state, incl. dht.dat, in ~/.tensorswarm by default)\n");
     return 2;
 }
 
@@ -58,7 +62,12 @@ static int run_record_command(const char *path) {
 static int run_seed_command(int argc, char **argv) {
     const char *path = argv[2];
     long port = CLI_DEFAULT_PORT;
+    tswarm_dht_options dht;
+    tswarm_dht_options_init(&dht);
     for (int i = 3; i < argc; i++) {
+        int dht_option = tswarm_dht_parse_option(argc, argv, &i, &dht);
+        if (dht_option < 0) return print_usage();
+        if (dht_option == 1) continue;
         if (strcmp(argv[i], "--listen") == 0 && i + 1 < argc) port = strtol(argv[++i], NULL, 10);
         else return print_usage();
     }
@@ -74,6 +83,8 @@ static int run_seed_command(int argc, char **argv) {
     print_record(&served.record);
     printf("seeding on port %ld\n", port);
     fflush(stdout);
+    if (dht.enabled && tswarm_dht_start_announcer(&dht, &served.record, (uint16_t)port) != 0)
+        fprintf(stderr, "tswarm: DHT unavailable; seeding to peers that know this address only\n");
     tsw_seeder_run(&served, listen_fd, CLI_MAX_CONNECTIONS);
     fprintf(stderr, "tswarm: accept failed; seeding stopped\n");
     tsw_served_file_close(&served);
@@ -81,9 +92,13 @@ static int run_seed_command(int argc, char **argv) {
 }
 
 /* Parses get's options into request. @return 0, or -1 on a usage error. */
-static int parse_get_options(int argc, char **argv, tsw_fetch_request *request, const char **peers, const char **webs) {
+static int parse_get_options(int argc, char **argv, tsw_fetch_request *request, const char **peers, const char **webs,
+                             tswarm_dht_options *dht) {
     if (tsw_hex_decode(argv[2], request->sha256, 32) != 0) return -1;
     for (int i = 3; i < argc; i++) {
+        int dht_option = tswarm_dht_parse_option(argc, argv, &i, dht);
+        if (dht_option < 0) return -1;
+        if (dht_option == 1) continue;
         const char *option = argv[i];
         const char *value = i + 1 < argc ? argv[i + 1] : NULL;
         if (!value) return -1;
@@ -107,11 +122,26 @@ static int parse_get_options(int argc, char **argv, tsw_fetch_request *request, 
 
 static int run_get_command(int argc, char **argv) {
     const char *peers[CLI_MAX_SOURCES], *webs[CLI_MAX_SOURCES];
+    static char endpoints[CLI_MAX_SOURCES][128];
+    char bad_roots_path[4096];
+    tswarm_dht_options dht;
+    tswarm_dht_options_init(&dht);
     tsw_fetch_request request;
     memset(&request, 0, sizeof request);
     request.peer_endpoints = peers;
     request.web_urls = webs;
-    if (parse_get_options(argc, argv, &request, peers, webs) != 0) return print_usage();
+    if (parse_get_options(argc, argv, &request, peers, webs, &dht) != 0) return print_usage();
+    if (tswarm_dht_state_file(&dht, "bad_roots", bad_roots_path, sizeof bad_roots_path) == 0) request.bad_roots_path = bad_roots_path;
+    if (dht.enabled) {   /* peers given by address first, then holders found through the DHT */
+        tsw_file_record record = { .size = request.size };
+        memcpy(record.sha256, request.sha256, 32);
+        memcpy(record.pieces_root, request.root, 32);
+        int count = 0;
+        for (; count < request.peer_count; count++) snprintf(endpoints[count], sizeof endpoints[0], "%s", peers[count]);
+        count = tswarm_dht_find_peers(&dht, &record, request.have_root, endpoints, count, CLI_MAX_SOURCES);
+        for (int i = 0; i < count; i++) peers[i] = endpoints[i];
+        request.peer_count = count;
+    }
     tsw_fetch_report report;
     int result = tsw_fetch_run(&request, &report);
     printf("%s: %llu bytes from peers, %llu from web seeds, %llu pieces reused, %d sources dropped, root %s\n",
@@ -126,5 +156,6 @@ int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "record") == 0) return run_record_command(argv[2]);
     if (argc >= 3 && strcmp(argv[1], "seed") == 0) return run_seed_command(argc, argv);
     if (argc >= 3 && strcmp(argv[1], "get") == 0) return run_get_command(argc, argv);
+    if (argc >= 2 && strcmp(argv[1], "dht") == 0) return tswarm_dht_command(argc, argv);
     return print_usage();
 }

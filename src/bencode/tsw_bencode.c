@@ -19,6 +19,7 @@ typedef struct {
     size_t                length;
     size_t                position;
     tsw_bencode_document *document;
+    int                   allow_unsorted_keys;   /* any key order; duplicates still refused */
 } bencode_parser;
 
 static int parse_value(bencode_parser *parser, int depth);
@@ -76,6 +77,17 @@ static int compare_keys(const tsw_bencode_node *left, const tsw_bencode_node *ri
     return (left->string_length > right->string_length) - (left->string_length < right->string_length);
 }
 
+/* Unsorted mode: is the key at key_index equal to an earlier key of the dict at dict_index? */
+static int key_seen_before(const tsw_bencode_document *document, size_t dict_index, size_t key_index) {
+    size_t child = dict_index + 1;
+    while (child < key_index) {
+        if (compare_keys(&document->nodes[child], &document->nodes[key_index]) == 0) return 1;
+        size_t value = child + document->nodes[child].subtree_size;
+        child = value + document->nodes[value].subtree_size;
+    }
+    return 0;
+}
+
 static int parse_container(bencode_parser *parser, int depth, tsw_bencode_type type) {
     long index = allocate_node(parser, type);
     if (index < 0) return -1;
@@ -88,7 +100,9 @@ static int parse_container(bencode_parser *parser, int depth, tsw_bencode_type t
         if (type == TSW_BENCODE_DICT && children % 2 == 0) {
             const tsw_bencode_node *key = &parser->document->nodes[child_index];
             if (key->type != TSW_BENCODE_STRING) return -1;
-            if (previous_key >= 0 && compare_keys(&parser->document->nodes[previous_key], key) >= 0) return -1;
+            if (parser->allow_unsorted_keys) {
+                if (key_seen_before(parser->document, (size_t)index, child_index)) return -1;
+            } else if (previous_key >= 0 && compare_keys(&parser->document->nodes[previous_key], key) >= 0) return -1;
             previous_key = (long)child_index;
         }
         children++;
@@ -120,11 +134,19 @@ static int parse_value(bencode_parser *parser, int depth) {
     return -1;
 }
 
-int tsw_bencode_decode(const uint8_t *input, size_t length, tsw_bencode_document *document) {
-    bencode_parser parser = { input, length, 0, document };
+static int decode(const uint8_t *input, size_t length, tsw_bencode_document *document, int allow_unsorted_keys) {
+    bencode_parser parser = { input, length, 0, document, allow_unsorted_keys };
     document->node_count = 0;
     if (parse_value(&parser, 0) != 0) return -1;
     return parser.position == length ? 0 : -1;
+}
+
+int tsw_bencode_decode(const uint8_t *input, size_t length, tsw_bencode_document *document) {
+    return decode(input, length, document, 0);
+}
+
+int tsw_bencode_decode_unsorted(const uint8_t *input, size_t length, tsw_bencode_document *document) {
+    return decode(input, length, document, 1);
 }
 
 long tsw_bencode_child(const tsw_bencode_document *document, size_t node_index, size_t position) {

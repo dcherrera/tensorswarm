@@ -32,6 +32,7 @@ typedef struct {
     int          web_count;
     const char  *web_protocols;       /* curl --proto, default "=https" */
     int          web_streams;         /* parallel ranges per web seed (0: TSW_FETCH_DEFAULT_WEB_STREAMS) */
+    const char  *bad_roots_path;      /* claimed roots that failed a check (spec §6.2); NULL: not kept */
 } tsw_fetch_request;
 
 typedef struct {
