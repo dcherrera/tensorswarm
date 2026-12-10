@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file tsw_manifest_fetch.c
- * @brief Implementation of the one-peer manifest fetch.
+ * @brief Implementation of the `tsw_get` client session and the manifest fetch.
  *
  * @status None
  * @issues None
@@ -86,13 +86,15 @@ static int wait_piece(tsw_peer_stream *stream, const uint8_t id[32], uint32_t pi
     return -1;
 }
 
-static int fetch_pieces(int fd, tsw_peer_stream *stream, uint8_t remote_id, const uint8_t id[32], tsw_byte_buffer *out) {
+static int fetch_pieces(int fd, tsw_peer_stream *stream, uint8_t remote_id, const uint8_t id[32], uint32_t max_total,
+                        tsw_byte_buffer *out) {
     uint32_t total = 0, pieces = 1;
     for (uint32_t piece = 0; piece < pieces; piece++) {
         tsw_get_message reply;
         if (request_piece(fd, remote_id, id, piece) != 0 || wait_piece(stream, id, piece, &reply) != 0) return -1;
         if (piece == 0) {
             total = reply.total_size;
+            if (total > max_total) return -2;
             pieces = tsw_get_piece_count(total);
         } else if (reply.total_size != total) {
             return -2;   /* the size changed between pieces */
@@ -103,24 +105,45 @@ static int fetch_pieces(int fd, tsw_peer_stream *stream, uint8_t remote_id, cons
     return 0;
 }
 
-int tsw_manifest_fetch(const char *endpoint, const uint8_t id[32], tsw_utp *utp, int utp_only, tsw_byte_buffer *out) {
+int tsw_get_session_open(tsw_get_session *session, const char *endpoint, const uint8_t key[20], tsw_utp *utp, int utp_only) {
     char host[100];
     uint16_t port;
-    uint8_t key[20];
-    out->length = 0;
-    tsw_manifest_lookup_key(id, key);
+    memset(session, 0, sizeof *session);
+    session->fd = -1;
     if (tsw_tcp_parse_endpoint(endpoint, host, sizeof host, &port) != 0) return -1;
     int fd = utp && utp_only ? -1 : tsw_tcp_connect(host, port, FETCH_CONNECT_TIMEOUT_MS);
     if (fd < 0 && utp) fd = tsw_utp_connect(utp, host, port, FETCH_CONNECT_TIMEOUT_MS);
     if (fd < 0) return -1;
-    int result = send_handshakes(fd, key);
-    tsw_peer_stream stream;
-    tsw_peer_stream_init(&stream, fd);
-    uint8_t remote_id = result == 0 ? wait_remote_get_id(&stream) : 0;
-    if (remote_id == 0) result = -1;
-    if (result == 0) result = fetch_pieces(fd, &stream, remote_id, id, out);
-    tsw_peer_stream_free(&stream);
-    close(fd);
+    session->fd = fd;
+    tsw_peer_stream_init(&session->stream, fd);
+    session->remote_get_id = send_handshakes(fd, key) == 0 ? wait_remote_get_id(&session->stream) : 0;
+    if (session->remote_get_id != 0) return 0;
+    tsw_get_session_close(session);
+    return -1;
+}
+
+int tsw_get_session_fetch(tsw_get_session *session, const uint8_t id[32], uint32_t max_total, tsw_byte_buffer *out) {
+    out->length = 0;
+    int result = fetch_pieces(session->fd, &session->stream, session->remote_get_id, id, max_total, out);
+    if (result != 0) out->length = 0;
+    return result;
+}
+
+void tsw_get_session_close(tsw_get_session *session) {
+    if (session->fd < 0) return;
+    tsw_peer_stream_free(&session->stream);
+    close(session->fd);
+    session->fd = -1;
+}
+
+int tsw_manifest_fetch(const char *endpoint, const uint8_t id[32], tsw_utp *utp, int utp_only, tsw_byte_buffer *out) {
+    uint8_t key[20];
+    tsw_get_session session;
+    out->length = 0;
+    tsw_manifest_lookup_key(id, key);
+    if (tsw_get_session_open(&session, endpoint, key, utp, utp_only) != 0) return -1;
+    int result = tsw_get_session_fetch(&session, id, TSW_GET_MAX_TOTAL, out);
+    tsw_get_session_close(&session);
     uint8_t digest[32];
     if (result == 0) {
         tsw_sha256_digest(out->bytes, out->length, digest);

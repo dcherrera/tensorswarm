@@ -1,4 +1,5 @@
 | `K_man` | `SHA-256("tensorswarm-manifest-v1" ‖ manifest id)[0:20]` | every holder of the manifest (section 7) |
+| `K_pub` | `slot[0:20]`, slot = `SHA-256("tensorswarm-publisher-v1" ‖ key set id ‖ name)` | every holder of a release record (section 11) |
 <!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 # TensorSwarm protocol
 
@@ -87,8 +88,9 @@ is base layer 8 (16 KiB × 2⁸).
 ### 4.3 Connections and `tsw_get`
 
 The 20-byte key of the BEP 3 handshake names what the connection is for: `K_file` or `K_v2` of a held file (record,
-full bitfield, blocks, hashes), or `K_man` of a held manifest (manifest connection: no record, no bitfield; needs the
-extension bit). On any connection a peer that sent its extended handshake may fetch held manifests:
+full bitfield, blocks, hashes), `K_man` of a held manifest or `K_pub` of a held release record (object connection: no record, no
+bitfield; needs the extension bit). On any connection a peer that sent its extended handshake may fetch held objects
+(manifests; publisher key sets by id and release records by slot, section 11):
 
 ```
 request  { "id": <manifest id>, "msg_type": 0, "piece": n }
@@ -282,7 +284,7 @@ Rules:
 ```
 tswarm:f/<sha256 hex>?s=<size>[&r=<root hex>][&w=<web seed>]...[&p=<host:port>]...
 tswarm:m/<manifest id hex>[?s=<size>][&p=<host:port>]...
-tswarm:k/<publisher key set id hex>/<name>            (resolved in Phase 5)
+tswarm:k/<publisher key set id hex>/<name>[?p=<host:port>]...   (section 11)
 magnet:?xt=urn:btmh:1220<infohash_v2 hex>[&xl=<size>][&ws=<web seed>][&x.pe=<host:port>]
 ```
 Values are percent-decoded and must decode to printable, non-space bytes; web seeds must be `https://`; `s` and `r`
@@ -313,3 +315,40 @@ verified `.ingot` piece, in order, streams through a pipe into the decoder while
 is written to `<path>.decode`, capped at the original's size, hashed independently of the decoder, and renamed into
 place only if its sha256 is the original's; otherwise it is deleted and the original is fetched. The `.ingot` is
 deleted after decoding unless `--keep-ingot` (to seed the Ingot form). Delta forms (`base_sha256`) are not used yet.
+
+## 11. Publisher names
+
+Optional signed names (spec §4.5, §18.2): `tswarm:k/<key set id>/<name>` resolves to a publisher's newest manifest.
+Trust in a key set id comes from where the publisher posts it, never from the network. No BEP 44 mutable items.
+
+**Key set** (canonical bencode, ≤ 4 KiB; key set id = its SHA-256):
+```
+{ "alg": ["ed25519", "ml-dsa-65"], "ed25519": <32 B>, "ml-dsa-65": <1,952 B>, "tensorswarm-keyset": 1 }
+```
+**Signature object** over `"tensorswarm-sig-v1" 0x00 <type> 0x00 SHA-256(object bytes)`, type `release`,
+`manifest` or `keyset`; Ed25519 (RFC 8032) and ML-DSA-65 (FIPS 204, empty context, hedged):
+```
+{ "alg": ["ed25519", "ml-dsa-65"], "key": <key set id>, "sig": { "ed25519": <64 B>, "ml-dsa-65": <3,309 B> }, "v": 1 }
+```
+`alg` holds known ids only, each once, ascending; `sig` holds exactly one signature per listed id. Valid only if the
+required set `{ed25519, ml-dsa-65}` is listed and every listed algorithm verifies against the key set.
+
+**Release record** (≤ 16 KiB): `{ "release": <body bytes>, "sig": <signature object, type release> }`, body:
+```
+{ "alg": [...], "key": <key set id>, "manifest": <manifest id>, "manifest size": 1..1 MiB,
+  "name": 1-128 bytes of [A-Za-z0-9._-] (not "." or ".."), "seq": ≥ 1, "tensorswarm-release": 1 }
+```
+The body's `alg` must equal the signature's; its `key` and `name` must be the ones being resolved.
+
+**Finding and serving.** A holder announces `K_pub` (section 3) and serves, by `tsw_get`, the key set under its id
+(checked by SHA-256, ≤ 4 KiB) and its newest release record under the 32-byte slot (checked by signature). A seeder
+serves the stored record of every name whose newest known release points at a manifest it serves.
+
+**Resolving.** Ask every holder found (link `p=`, `--peer`, `K_pub` on the DHT): the key set first when not stored,
+then the record. A record is kept only if it verifies and its `seq` is above the stored one for (key set, name), so a
+holder can withhold a newer record but never forge one or roll a client back. State: `keysets/<id>.keyset` and
+`names/<slot>.release` under the state directory.
+
+**Keys.** `publisher.key` holds the two 32-byte seeds (`{"ed25519", "ml-dsa-65", "tensorswarm-key": 1}`), created mode
+0600 and never overwritten; it is refused when any group or other permission bit is set. Key pairs are derived from
+the seeds on use and wiped after.

@@ -114,6 +114,16 @@ void tsw_served_manifest_set(tsw_served_manifest *served, uint8_t *bytes, size_t
     served->length = length;
     tsw_manifest_id(bytes, length, served->id);
     tsw_manifest_lookup_key(served->id, served->lookup_key);
+    served->listed = 1;
+}
+
+void tsw_served_object_set(tsw_served_manifest *served, uint8_t *bytes, size_t length, const uint8_t id[32],
+                           const uint8_t lookup_key[20]) {
+    served->bytes = bytes;
+    served->length = length;
+    memcpy(served->id, id, 32);
+    memcpy(served->lookup_key, lookup_key, 20);
+    served->listed = 0;
 }
 
 typedef struct {
@@ -244,7 +254,8 @@ static int send_opening(seeder_connection *connection, int extensions) {
     if (extensions) {
         uint8_t ids[TSW_HANDSHAKE_MAX_MANIFESTS][32];
         int count = 0;
-        for (size_t i = 0; i < set->manifest_count && count < TSW_HANDSHAKE_MAX_MANIFESTS; i++) memcpy(ids[count++], set->manifests[i].id, 32);
+        for (size_t i = 0; i < set->manifest_count && count < TSW_HANDSHAKE_MAX_MANIFESTS; i++)
+            if (set->manifests[i].listed) memcpy(ids[count++], set->manifests[i].id, 32);
         tsw_byte_buffer body;
         tsw_byte_buffer_init(&body);
         int encoded = tsw_extended_handshake_encode(connection->file ? &connection->file->record : NULL,

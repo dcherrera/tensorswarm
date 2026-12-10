@@ -31,6 +31,10 @@ C11, no dependencies beyond libc and the curl command; the Ingot decoder comes f
     tswarm get tswarm:m/<id> -o DIR                               # a whole model: manifest from peers, then every file
     tswarm get --manifest-file M -o DIR                           # the same, with the manifest at hand
     tswarm manifest build <dir> --licence SPDX -o M --ingot       # X.ingot next to X becomes X's Ingot form
+    tswarm keygen -o KEYS                                         # publisher keys (Ed25519 + ML-DSA-65)
+    tswarm publish M --key KEYS --name NAME                       # sign NAME -> M; `seed --manifest M` announces it
+    tswarm resolve tswarm:k/<key set id>/<name>                   # newest verified manifest of a name
+    tswarm get tswarm:k/<key set id>/<name> -o DIR                # resolve, then get that model
 
 Peers come first: a web seed takes only pieces no peer can serve, helps while peers together deliver under
 `--web-floor` (default 1M per second, judged over 10-second windows) and joins the endgame (`--web-race`: no preference).

@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file tsw_seeder.h
- * @brief Serves verified files and manifests to peers over TCP and uTP (BEP 3 + 10 + 52; 29), from any listener
+ * @brief Serves verified files, manifests and publisher records to peers over TCP and uTP (BEP 3 + 10 + 52; 29), from any listener
  *        that yields stream fds. A connection's BEP 3 handshake names what it wants: a file (its sha256 lookup key or truncated v2 infohash) or a manifest (K_man). File
  *        connections get the `tsw` record, a full bitfield, blocks and piece-layer hashes; every connection can fetch
  *        held manifests with `tsw_get`. One thread per connection. Caps (spec §9, tsw_seed_caps): connections in
@@ -37,11 +37,14 @@ typedef struct {
     uint8_t         truncated_infohash[20];
 } tsw_served_file;
 
+/** An object served by `tsw_get`: a manifest (listed in extended handshakes), or a publisher key set or release
+ *  record (spec §4.5; found under K_pub, not listed). */
 typedef struct {
-    uint8_t  id[32];
-    uint8_t  lookup_key[20];              /* K_man(id) */
-    uint8_t *bytes;                       /* canonical manifest bytes (owned) */
+    uint8_t  id[32];                      /* manifest or key set id (sha256 of bytes), or release slot */
+    uint8_t  lookup_key[20];              /* K_man(id), or K_pub */
+    uint8_t *bytes;                       /* canonical bytes (owned) */
     size_t   length;
+    int      listed;                      /* 1: a manifest, named in extended handshakes */
 } tsw_served_manifest;
 
 /** What one seeder serves. Arrays are the caller's and must outlive tsw_seeder_run. */
@@ -58,6 +61,10 @@ void tsw_served_file_close(tsw_served_file *served);
 
 /** Takes ownership of bytes (already parsed and validated by the caller) and fills id and key. */
 void tsw_served_manifest_set(tsw_served_manifest *served, uint8_t *bytes, size_t length);
+
+/** Takes ownership of bytes of an unlisted object (key set, release record) served as id under lookup_key. */
+void tsw_served_object_set(tsw_served_manifest *served, uint8_t *bytes, size_t length, const uint8_t id[32],
+                           const uint8_t lookup_key[20]);
 
 typedef struct tsw_seeder tsw_seeder;
 

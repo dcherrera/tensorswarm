@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file tswarm_main.c
- * @brief The `tswarm` command line: `record`, `seed`, `get`, `dht`, `manifest`, `daemon`.
+ * @brief The `tswarm` command line: `record`, `seed`, `get`, `dht`, `manifest`, `daemon`, `keygen`, `publish`, `resolve`.
  *
  * @status Phase 3: peers by address and through the Mainline DHT; manifests.
  * @issues None
@@ -19,6 +19,7 @@
 #include "tswarm_manifest_commands.h"
 #include "tswarm_model_commands.h"
 #include "tswarm_progress.h"
+#include "tswarm_publisher_commands.h"
 #include "tswarm_seed_options.h"
 #include "../manifest/tsw_link.h"
 #include "../transfer/tsw_peer_source.h"
@@ -45,6 +46,10 @@ static int print_usage(void) {
             "       tswarm daemon url | status | ls | add <link> | accept | pause | resume | remove <id>\n"
             "       tswarm dht lookup | node ...\n"
             "       tswarm manifest build | from-hf | show ...\n"
+            "       tswarm keygen -o DIR\n"
+            "       tswarm publish <manifest file> --key DIR --name NAME [--seq N]\n"
+            "       tswarm resolve tswarm:k/<key set id>/<name> [--peer HOST:PORT]...\n"
+            "       tswarm get tswarm:k/<key set id>/<name> -o DIR [model get options]\n"
             "Discovery options: --no-dht  --dht-node HOST:PORT...  --no-public-bootstrap  --state-dir DIR  --no-lsd  --no-pex\n"
             "Transport options: --no-utp  --utp-only  --map-port (PCP / NAT-PMP / UPnP)  --nat-gateway IP[:PORT]\n"
             "  --relay HOST:PORT (BEP 55 introducer)  --no-relay-links\n"
@@ -255,6 +260,7 @@ int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "record") == 0) return run_record_command(argv[2]);
     if (argc >= 3 && strcmp(argv[1], "seed") == 0)
         return has_argument(argc, argv, "--manifest") || has_argument(argc, argv, "--file") ? tswarm_seed_model_command(argc, argv) : run_seed_command(argc, argv);
+    if (argc >= 3 && strcmp(argv[1], "get") == 0 && strncmp(argv[2], "tswarm:k/", 9) == 0) return tswarm_get_name_command(argc, argv);
     if (argc >= 3 && strcmp(argv[1], "get") == 0 && !has_argument(argc, argv, "-o") && !has_argument(argc, argv, "--resolve-only"))
         return tswarm_daemon_get_command(argc, argv);
     if (argc >= 3 && strcmp(argv[1], "get") == 0)
@@ -263,5 +269,8 @@ int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "daemon") == 0) return tswarm_daemon_command(argc, argv);
     if (argc >= 2 && strcmp(argv[1], "dht") == 0) return tswarm_dht_command(argc, argv);
     if (argc >= 2 && strcmp(argv[1], "manifest") == 0) return tswarm_manifest_command(argc, argv);
+    if (argc >= 2 && strcmp(argv[1], "keygen") == 0) return tswarm_keygen_command(argc, argv);
+    if (argc >= 2 && strcmp(argv[1], "publish") == 0) return tswarm_publish_command(argc, argv);
+    if (argc >= 2 && strcmp(argv[1], "resolve") == 0) return tswarm_resolve_command(argc, argv);
     return print_usage();
 }
