@@ -27,6 +27,8 @@ int tsw_extended_handshake_encode(const tsw_file_record *record, uint32_t reques
     tsw_bencode_begin_dict(&writer);
     tsw_bencode_write_key(&writer, "tsw_get");
     tsw_bencode_write_integer(&writer, TSW_GET_LOCAL_EXTENSION_ID);
+    tsw_bencode_write_key(&writer, "ut_holepunch");
+    tsw_bencode_write_integer(&writer, TSW_HOLEPUNCH_LOCAL_EXTENSION_ID);
     tsw_bencode_write_key(&writer, "ut_pex");
     tsw_bencode_write_integer(&writer, TSW_PEX_LOCAL_EXTENSION_ID);
     tsw_bencode_end(&writer);
@@ -79,6 +81,7 @@ static void decode_extension_ids(const tsw_bencode_document *document, tsw_exten
     if (names < 0 || document->nodes[names].type != TSW_BENCODE_DICT) return;
     handshake->tsw_get_id = (uint8_t)bounded_integer(document, names, "tsw_get", 1, 255);
     handshake->pex_id = (uint8_t)bounded_integer(document, names, "ut_pex", 1, 255);
+    handshake->holepunch_id = (uint8_t)bounded_integer(document, names, "ut_holepunch", 1, 255);
 }
 
 static void decode_manifests(const tsw_bencode_document *document, long tsw, tsw_extended_handshake *handshake) {

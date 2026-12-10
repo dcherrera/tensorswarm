@@ -433,10 +433,11 @@ static int job_over(fetch_job *job) {
     return over;
 }
 
-/* Opens one peer learned by PEX; keeps it only if it describes this file with this root. @return 0 kept, -1. */
-static int recruit_peer(fetch_job *job, const char *endpoint, int *worker_count) {
+/* Opens one peer learned by PEX (through relay, BEP 55, when it cannot be reached directly); keeps it only if it
+ * describes this file with this root. @return 0 kept, -1. */
+static int recruit_peer(fetch_job *job, const char *endpoint, const char *relay, int *worker_count) {
     tsw_peer_source *source = &job->peers[job->peer_count];
-    if (tsw_peer_source_open(source, endpoint, job->key, job->piece_count, &job->peer_options) != 0) {
+    if (tsw_peer_source_open_via(source, endpoint, relay[0] ? relay : NULL, job->key, job->piece_count, &job->peer_options) != 0) {
         tsw_peer_source_close(source);
         return -1;
     }
@@ -447,7 +448,8 @@ static int recruit_peer(fetch_job *job, const char *endpoint, int *worker_count)
         tsw_peer_source_close(source);
         return -1;
     }
-    fprintf(stderr, "tswarm: peer %s from PEX added as a source\n", endpoint);
+    if (source->through_relay) fprintf(stderr, "tswarm: peer %s from PEX added as a source (holepunch via %s)\n", endpoint, relay);
+    else fprintf(stderr, "tswarm: peer %s from PEX added as a source\n", endpoint);
     source->download_limiter = &job->download_limiter;
     job->peer_count++;
     job->report->peers_from_pex++;
@@ -479,11 +481,11 @@ static void *recruiter_thread(void *argument) {
     recruiter *state = argument;
     fetch_job *job = state->job;
     while (!job_over(job)) {
-        char endpoint[128];
+        char endpoint[128], relay[128];
         int took = 0;
         while (job->peer_count < FETCH_MAX_SOURCES && state->worker_count < 3 * FETCH_MAX_SOURCES && !job_over(job) &&
-               tsw_peer_pool_take(&job->pex_pool, endpoint)) {
-            recruit_peer(job, endpoint, &state->worker_count);
+               tsw_peer_pool_take(&job->pex_pool, endpoint, relay)) {
+            recruit_peer(job, endpoint, relay, &state->worker_count);
             took = 1;
         }
         if (!took) wait_for_change(job, 500);

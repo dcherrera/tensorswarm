@@ -36,13 +36,13 @@ LIB_SOURCES := src/hash/tsw_sha256.c src/hash/tsw_hex.c src/hash/tsw_merkle.c \
                src/manifest/tsw_link.c src/manifest/tsw_hf_listing.c src/wire/tsw_get_message.c \
                src/transfer/tsw_manifest_fetch.c src/net/tsw_clock.c src/transfer/tsw_rate_limiter.c src/transfer/tsw_choker.c \
                src/transfer/tsw_seed_caps.c src/transfer/tsw_peer_pool.c src/wire/tsw_pex_message.c src/net/tsw_lsd_message.c \
-               src/net/tsw_lsd.c src/utp/tsw_utp_packet.c src/utp/tsw_utp_connection.c src/utp/tsw_utp.c \
+               src/net/tsw_lsd.c src/wire/tsw_holepunch_message.c src/transfer/tsw_relay.c src/transfer/tsw_relay_link.c src/utp/tsw_utp_packet.c src/utp/tsw_utp_connection.c src/utp/tsw_utp.c \
                src/net/tsw_http_client.c src/nat/tsw_natpmp.c src/nat/tsw_gateway.c src/nat/tsw_upnp.c src/nat/tsw_port_mapper.c
 LIB_OBJECTS := $(LIB_SOURCES:%.c=$(BUILD)/%.o)
 LIBRARY     := $(BUILD)/libtensorswarm.a
 CLI         := $(BUILD)/tswarm
 TESTS       := $(BUILD)/test_sha256 $(BUILD)/test_merkle $(BUILD)/test_bencode $(BUILD)/test_wire $(BUILD)/test_dht $(BUILD)/test_dht_network $(BUILD)/test_manifest $(BUILD)/test_link_json \
-               $(BUILD)/test_seed_policy $(BUILD)/test_discovery $(BUILD)/test_utp $(BUILD)/test_nat
+               $(BUILD)/test_seed_policy $(BUILD)/test_discovery $(BUILD)/test_utp $(BUILD)/test_nat $(BUILD)/test_holepunch
 
 all: $(LIBRARY) $(CLI)
 
@@ -93,6 +93,7 @@ test: $(TESTS) $(CLI) $(INGOT_CLI) $(BUILD)/tsw_test_safetensors $(BUILD)/tsw_te
 	@sh test/host/test_discovery_local.sh $(CLI) $(BUILD)/test_discovery_local
 	@sh test/host/test_utp_local.sh $(CLI) $(BUILD)/test_utp_local
 	@sh test/host/test_portmap_local.sh $(CLI) $(BUILD)/tsw_test_fake_gateway $(BUILD)/test_portmap_local
+	@sh test/host/test_holepunch_local.sh $(CLI) $(BUILD)/test_holepunch_local
 
 clean:
 	rm -rf $(BUILD)
@@ -105,7 +106,7 @@ FUZZ_FLAGS   := -std=c11 -g -O1 -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE -pt
                 -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
 FUZZ_TARGETS := $(BUILD)/fuzz_bencode $(BUILD)/fuzz_wire_message $(BUILD)/fuzz_dht $(BUILD)/fuzz_manifest \
                 $(BUILD)/fuzz_link $(BUILD)/fuzz_json $(BUILD)/fuzz_tsw_get $(BUILD)/fuzz_ingot $(BUILD)/fuzz_lsd $(BUILD)/fuzz_pex $(BUILD)/fuzz_utp \
-                $(BUILD)/fuzz_natpmp $(BUILD)/fuzz_upnp
+                $(BUILD)/fuzz_natpmp $(BUILD)/fuzz_upnp $(BUILD)/fuzz_holepunch
 FUZZ_ITERATIONS ?= 200000
 
 $(BUILD)/fuzz_%: test/fuzz/fuzz_%.c test/fuzz/tsw_fuzz_driver.c $(LIB_SOURCES)

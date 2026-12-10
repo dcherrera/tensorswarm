@@ -22,6 +22,7 @@
 #define TSW_HANDSHAKE_MAX_MANIFESTS   32
 #define TSW_GET_LOCAL_EXTENSION_ID    1     /* the id we ask peers to use for `tsw_get` messages sent to us */
 #define TSW_PEX_LOCAL_EXTENSION_ID    2     /* the id we ask peers to use for `ut_pex` (BEP 11) messages sent to us */
+#define TSW_HOLEPUNCH_LOCAL_EXTENSION_ID 3  /* the id we ask peers to use for `ut_holepunch` (BEP 55) messages */
 
 typedef struct {
     int             has_record;
@@ -29,6 +30,7 @@ typedef struct {
     uint32_t        request_queue_depth;    /* reqq; 0 when absent */
     uint8_t         tsw_get_id;             /* peer's id for `tsw_get` (m.tsw_get); 0: not supported */
     uint8_t         pex_id;                 /* peer's id for `ut_pex` (m.ut_pex); 0: not supported */
+    uint8_t         holepunch_id;           /* peer's id for `ut_holepunch` (m.ut_holepunch); 0: not supported */
     uint16_t        listen_port;            /* `p`: the port the peer accepts connections on; 0: not told */
     int             manifest_count;
     uint8_t         manifests[TSW_HANDSHAKE_MAX_MANIFESTS][32];

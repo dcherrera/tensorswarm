@@ -21,6 +21,8 @@
 #include "tsw_choker.h"
 #include "../wire/tsw_pex_message.h"
 #include "tsw_rate_limiter.h"
+#include "tsw_relay.h"
+#include "../wire/tsw_holepunch_message.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -53,6 +55,7 @@ typedef struct {
     uint8_t  ip[16];
     uint16_t port;
     int64_t  last_seen_ms;
+    int      holepunch;      /* it takes ut_holepunch (passed on as a PEX flag) */
 } seeder_known_peer;
 
 struct tsw_seeder {
@@ -73,6 +76,7 @@ struct tsw_seeder {
     uint64_t           uploaded;
     int                stopping;
     seeder_known_peer  known[SEEDER_KNOWN_PEERS];
+    tsw_relay         *relay;
 };
 
 int tsw_served_file_open(const char *path, tsw_served_file *served) {
@@ -123,6 +127,10 @@ typedef struct {
     const tsw_served_file *file;          /* the file of this connection, or NULL (manifest connection) */
     uint8_t                peer_get_id;   /* the peer's id for tsw_get, from its extended handshake */
     uint8_t                peer_pex_id;   /* the peer's id for ut_pex; 0: it does not take PEX */
+    uint8_t                peer_holepunch_id;   /* the peer's id for ut_holepunch; 0: not supported */
+    int                    relay_slot;    /* its seeder->relay entry, or -1 */
+    int                    datagram;      /* came over uTP: source_port is its UDP endpoint */
+    uint16_t               source_port;
     uint8_t                ip[16];        /* the peer's address (IPv4 mapped) */
     uint16_t               listen_port;   /* the peer's `p`; 0: not told */
     int                    known_slot;    /* its seeder->known entry, or -1 */
@@ -306,7 +314,8 @@ static void remember_peer(seeder_connection *connection, uint16_t listen_port) {
     }
     int slot = match >= 0 ? match : free_slot >= 0 ? free_slot : oldest;
     if (slot >= 0) {
-        seeder->known[slot] = (seeder_known_peer){ 1, 1, connection->file_index, { 0 }, listen_port, tsw_clock_ms() };
+        seeder->known[slot] = (seeder_known_peer){ 1, 1, connection->file_index, { 0 }, listen_port, tsw_clock_ms(),
+                                                   connection->peer_holepunch_id != 0 };
         memcpy(seeder->known[slot].ip, connection->ip, 16);
         connection->known_slot = slot;
     }
@@ -330,7 +339,7 @@ static int pex_current(const seeder_connection *connection, tsw_pex_peer *curren
         memcpy(peer->ip, known->ip, 16);
         peer->is_v6 = memcmp(known->ip, mapped, 12) != 0;
         peer->port = known->port;
-        peer->flags = TSW_PEX_FLAG_REACHABLE;
+        peer->flags = TSW_PEX_FLAG_REACHABLE | (known->holepunch ? TSW_PEX_FLAG_HOLEPUNCH : 0);
     }
     return count;
 }
@@ -374,15 +383,46 @@ static int send_pex(seeder_connection *connection) {
     return result;
 }
 
+static int send_holepunch(seeder_connection *connection, const tsw_holepunch_message *holepunch) {
+    uint8_t body[TSW_HOLEPUNCH_MAX_SIZE];
+    int length = tsw_holepunch_encode(holepunch, body, sizeof body);
+    if (length < 0 || !connection->peer_holepunch_id) return 0;
+    tsw_wire_append_extended(&connection->out, connection->peer_holepunch_id, body, (size_t)length);
+    return send_buffer(connection->fd, &connection->out);
+}
+
+/* BEP 55: a peer asks to be introduced to another of our peers. Malformed or rate-limited requests are dropped. */
+static int answer_rendezvous(seeder_connection *connection, const tsw_wire_message *message) {
+    tsw_holepunch_message request, reply;
+    if (tsw_holepunch_parse(message->payload, message->payload_length, &request) != 0) return 0;
+    if (!tsw_relay_rendezvous(connection->seeder->relay, connection->relay_slot, &request, &reply, tsw_clock_ms())) return 0;
+    return send_holepunch(connection, &reply);
+}
+
+/* Connect messages other peers' rendezvous queued for this one. */
+static int send_queued_holepunch(seeder_connection *connection) {
+    tsw_holepunch_message message;
+    while (tsw_relay_take(connection->seeder->relay, connection->relay_slot, &message))
+        if (send_holepunch(connection, &message) != 0) return -1;
+    return 0;
+}
+
 static int handle_message(seeder_connection *connection, const tsw_wire_message *message) {
     if (message->type == TSW_WIRE_EXTENDED && message->extended_id == 0) {
         tsw_extended_handshake remote;
         if (tsw_extended_handshake_decode(message->payload, message->payload_length, &remote) != 0) return 0;
         connection->peer_get_id = remote.tsw_get_id;
         connection->peer_pex_id = remote.pex_id;
+        connection->peer_holepunch_id = remote.holepunch_id;
         if (connection->file && remote.listen_port && connection->known_slot < 0) remember_peer(connection, remote.listen_port);
+        if (connection->file)
+            connection->relay_slot = tsw_relay_join(connection->seeder->relay, connection->relay_slot, connection->ip,
+                                                    connection->datagram ? connection->source_port : remote.listen_port,
+                                                    remote.listen_port, remote.holepunch_id != 0);
         return 0;
     }
+    if (message->type == TSW_WIRE_EXTENDED && message->extended_id == TSW_HOLEPUNCH_LOCAL_EXTENSION_ID)
+        return answer_rendezvous(connection, message);
     if (message->type == TSW_WIRE_EXTENDED && message->extended_id == TSW_GET_LOCAL_EXTENSION_ID)
         return answer_manifest_request(connection, message);
     if (!connection->file) return 0;   /* manifest connection: nothing else to serve */
@@ -445,7 +485,8 @@ static void serve_connection(seeder_connection *connection) {
     size_t max_bitfield = connection->file ? (size_t)((tsw_file_record_piece_count(&connection->file->record) + 7) / 8) : 0;
     int64_t last_message = tsw_clock_ms();
     for (;;) {
-        if (connection->file && (follow_choke_state(connection) != 0 || send_pex(connection) != 0)) break;
+        if (connection->file && (follow_choke_state(connection) != 0 || send_pex(connection) != 0 ||
+                                 send_queued_holepunch(connection) != 0)) break;
         if (!connection->file && connection->seeder->stopping) break;
         int ready = tsw_peer_stream_wait(&stream, SEEDER_POLL_MS);
         if (ready < 0 || (ready == 0 && tsw_clock_ms() - last_message > SEEDER_IDLE_TIMEOUT_MS)) break;
@@ -472,6 +513,7 @@ static void *connection_thread(void *argument) {
     }
     seeder->connection_ip_used[connection->ip_slot] = 0;
     seeder->connections--;
+    tsw_relay_leave(seeder->relay, connection->relay_slot);
     pthread_cond_broadcast(&seeder->changed);
     pthread_mutex_unlock(&seeder->lock);
     free(connection);
@@ -489,7 +531,10 @@ tsw_seeder *tsw_seeder_new(const tsw_seed_set *set, const tsw_seed_caps *caps, c
         seeder->set.file_count = (size_t)caps->max_files;
     }
     seeder->file_uploaded = calloc(seeder->set.file_count + 1, sizeof *seeder->file_uploaded);
-    if (!seeder->file_uploaded) {
+    seeder->relay = tsw_relay_new(SEEDER_MAX_CONNECTIONS);
+    if (!seeder->file_uploaded || !seeder->relay) {
+        free(seeder->file_uploaded);
+        tsw_relay_free(seeder->relay);
         free(seeder);
         return NULL;
     }
@@ -525,7 +570,7 @@ static int admit(tsw_seeder *seeder, const uint8_t key[16]) {
 }
 
 /* Starts a thread for an accepted connection, or closes it when a cap refuses it. */
-static void accept_connection(tsw_seeder *seeder, int fd, const struct sockaddr_storage *address) {
+static void accept_connection(tsw_seeder *seeder, int fd, const struct sockaddr_storage *address, int datagram) {
     uint8_t key[16];
     address_key(address, key);
     seeder_connection *connection = calloc(1, sizeof *connection);
@@ -544,7 +589,10 @@ static void accept_connection(tsw_seeder *seeder, int fd, const struct sockaddr_
     seeder->handshaking++;
     pthread_mutex_unlock(&seeder->lock);
     *connection = (seeder_connection){ .seeder = seeder, .set = &seeder->set, .fd = fd, .ip_slot = slot, .choker_slot = -1,
-                                       .known_slot = -1 };
+                                       .known_slot = -1, .relay_slot = -1, .datagram = datagram,
+                                       .source_port = ntohs(address->ss_family == AF_INET6
+                                                            ? ((const struct sockaddr_in6 *)address)->sin6_port
+                                                            : ((const struct sockaddr_in *)address)->sin_port) };
     memcpy(connection->ip, key, 16);
     pthread_t thread;
     if (pthread_create(&thread, NULL, connection_thread, connection) != 0) {
@@ -581,7 +629,7 @@ static int tcp_accept(void *context, struct sockaddr_storage *from) {
     return errno == EINTR || errno == ECONNABORTED || errno == EAGAIN || errno == EMFILE || errno == ENFILE ? -1 : -2;
 }
 
-tsw_seed_listener tsw_seed_tcp_listener(int *listen_fd) { return (tsw_seed_listener){ *listen_fd, tcp_accept, listen_fd }; }
+tsw_seed_listener tsw_seed_tcp_listener(int *listen_fd) { return (tsw_seed_listener){ *listen_fd, tcp_accept, listen_fd, 0 }; }
 
 #define SEEDER_MAX_LISTENERS 4
 
@@ -600,7 +648,7 @@ int tsw_seeder_run(tsw_seeder *seeder, const tsw_seed_listener *listeners, int l
             memset(&address, 0, sizeof address);
             int fd = listeners[i].accept(listeners[i].context, &address);
             if (fd == -2) return -1;
-            if (fd >= 0) accept_connection(seeder, fd, &address);
+            if (fd >= 0) accept_connection(seeder, fd, &address, listeners[i].datagram);
         }
     }
 }
@@ -629,5 +677,6 @@ void tsw_seeder_free(tsw_seeder *seeder) {
     pthread_cond_destroy(&seeder->changed);
     pthread_mutex_destroy(&seeder->lock);
     free(seeder->file_uploaded);
+    tsw_relay_free(seeder->relay);
     free(seeder);
 }

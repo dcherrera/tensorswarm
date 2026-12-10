@@ -37,6 +37,7 @@ void tswarm_dht_options_init(tswarm_dht_options *options) {
     options->lsd_enabled = 1;
     options->pex_enabled = 1;
     options->utp_enabled = 1;
+    options->relay_links = 1;
 }
 
 int tswarm_discovery_enabled(const tswarm_dht_options *options) {
@@ -52,6 +53,12 @@ int tswarm_dht_parse_option(int argc, char **argv, int *index, tswarm_dht_option
     else if (strcmp(option, "--no-utp") == 0) options->utp_enabled = 0;
     else if (strcmp(option, "--utp-only") == 0) options->utp_only = 1;
     else if (strcmp(option, "--map-port") == 0) options->map_port = 1;
+    else if (strcmp(option, "--no-relay-links") == 0) options->relay_links = 0;
+    else if (strcmp(option, "--test-unreachable") == 0) options->test_unreachable = 1;
+    else if (strcmp(option, "--relay") == 0) {
+        if (*index + 1 >= argc || options->relay_count >= TSWARM_DHT_MAX_NODES) return -1;
+        options->relays[options->relay_count++] = argv[++*index];
+    }
     else if (strcmp(option, "--nat-gateway") == 0 || strcmp(option, "--upnp-ssdp") == 0) {
         if (*index + 1 >= argc) return -1;
         if (option[2] == 'n') options->nat_gateway = argv[++*index];
@@ -202,6 +209,7 @@ typedef struct {
     tsw_dht_runner           *runner;
     tswarm_dht_announce_list  list;
     uint16_t                  port;
+    tswarm_dht_options       *options;   /* lives for the process */
 } announcer;
 
 static void *announcer_thread(void *argument) {
@@ -217,6 +225,11 @@ static void *announcer_thread(void *argument) {
             printf("dht: announced %s to %d nodes (%d queries, %d other holders, %lld ms)\n", state->list.labels[k],
                    summary.announces, summary.queries, got, (long long)summary.elapsed_ms);
             fflush(stdout);
+            for (int i = 0; i < got && state->options->holders_found && strcmp(state->list.labels[k], "K_file") == 0; i++) {
+                char endpoint[128];
+                tsw_dht_address_format(&found[i].address, endpoint, sizeof endpoint);
+                state->options->holders_found(state->options->holders_context, endpoint);
+            }
         }
         struct timespec pause = { DHT_REANNOUNCE_SECONDS, 0 };
         nanosleep(&pause, NULL);
@@ -230,6 +243,7 @@ tsw_dht_runner *tswarm_dht_start_announcer(tswarm_dht_options *options, const ts
     state->runner = open_runner(options, port, 0);
     state->list = *list;
     state->port = announce_port;
+    state->options = options;
     pthread_t thread;
     if (!state->runner || pthread_create(&thread, NULL, announcer_thread, state) != 0) {
         if (state->runner) tsw_dht_runner_stop(state->runner);
@@ -252,7 +266,7 @@ static int utp_from_runner(void *context, const uint8_t *datagram, size_t length
 
 tsw_utp *tswarm_utp_open_listener(const tswarm_dht_options *options, tsw_dht_runner *runner, uint16_t port) {
     if (!options->utp_enabled) return NULL;
-    tsw_utp_config config = { .port = port, .accept_incoming = 1 };
+    tsw_utp_config config = { .port = port, .accept_incoming = 1, .drop_unsolicited = options->test_unreachable };
     if (runner) {
         config.send = tsw_dht_runner_send_datagram;
         config.send_context = runner;

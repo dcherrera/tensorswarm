@@ -37,7 +37,8 @@ static void take_pex(tsw_peer_source *source, const tsw_wire_message *message) {
             const tsw_pex_peer *peer = &pex->added[i];
             inet_ntop(peer->is_v6 ? AF_INET6 : AF_INET, peer->is_v6 ? peer->ip : peer->ip + 12, host, sizeof host);
             snprintf(endpoint, sizeof endpoint, peer->is_v6 ? "[%s]:%u" : "%s:%u", host, peer->port);
-            tsw_peer_pool_add(source->pex_pool, endpoint, 0);
+            if (peer->flags & TSW_PEX_FLAG_HOLEPUNCH) tsw_peer_pool_add_via(source->pex_pool, endpoint, source->endpoint);
+            else tsw_peer_pool_add(source->pex_pool, endpoint, 0);
         }
     }
     free(pex);
@@ -56,6 +57,8 @@ static int apply_state_message(tsw_peer_source *source, const tsw_wire_message *
         tsw_extended_handshake_decode(message->payload, message->payload_length, &source->remote);
     } else if (message->type == TSW_WIRE_EXTENDED && message->extended_id == TSW_PEX_LOCAL_EXTENSION_ID && source->pex_pool) {
         take_pex(source, message);
+    } else if (message->type == TSW_WIRE_EXTENDED && message->extended_id == TSW_HOLEPUNCH_LOCAL_EXTENSION_ID) {
+        source->holepunch_received = tsw_holepunch_parse(message->payload, message->payload_length, &source->holepunch) == 0;
     }
     return 0;
 }
@@ -86,6 +89,21 @@ int tsw_peer_source_wait_unchoked(tsw_peer_source *source, int timeout_ms) {
     return read_until_unchoked(source, timeout_ms);
 }
 
+int tsw_peer_source_poll(tsw_peer_source *source, int timeout_ms) {
+    int64_t now = tsw_clock_ms();
+    if (now >= source->next_keepalive_ms) {
+        static const uint8_t keepalive[4] = { 0 };
+        if (tsw_tcp_send_all(source->fd, keepalive, sizeof keepalive, PEER_MESSAGE_TIMEOUT_MS) != 0) return -1;
+        source->next_keepalive_ms = now + PEER_KEEPALIVE_MS;
+    }
+    for (int ready; (ready = tsw_peer_stream_wait(&source->stream, timeout_ms)) != 0; timeout_ms = 0) {
+        tsw_wire_message message;
+        if (ready < 0 || tsw_peer_stream_next(&source->stream, source->bitfield_bytes, PEER_MESSAGE_TIMEOUT_MS, &message) != 0 ||
+            apply_state_message(source, &message) != 0) return -1;
+    }
+    return 0;
+}
+
 static int exchange_handshakes(tsw_peer_source *source, const uint8_t key[20], uint16_t listen_port) {
     uint8_t peer_id[20], ours[TSW_WIRE_HANDSHAKE_SIZE], theirs[TSW_WIRE_HANDSHAKE_SIZE];
     tsw_wire_handshake handshake;
@@ -106,8 +124,61 @@ static int exchange_handshakes(tsw_peer_source *source, const uint8_t key[20], u
     return result;
 }
 
+/* The rendezvous for host:port, sent to the introducer; waits for its connect or error. @return 0 on connect, with
+ * the endpoint to connect to (the target's address as the relay sees it: a NAT may have changed the port). */
+static int ask_introduction(tsw_peer_source *introducer, const char *host, uint16_t port, char *connect_host, size_t capacity,
+                            uint16_t *connect_port) {
+    tsw_holepunch_message rendezvous = { .type = TSW_HOLEPUNCH_RENDEZVOUS, .port = port };
+    if (inet_pton(AF_INET, host, rendezvous.ip) != 1) {
+        if (inet_pton(AF_INET6, host, rendezvous.ip) != 1) return -1;
+        rendezvous.is_v6 = 1;
+    }
+    uint8_t body[TSW_HOLEPUNCH_MAX_SIZE];
+    int length = tsw_holepunch_encode(&rendezvous, body, sizeof body);
+    tsw_byte_buffer out;
+    tsw_byte_buffer_init(&out);
+    tsw_wire_append_extended(&out, introducer->remote.holepunch_id, body, (size_t)length);
+    int sent = out.out_of_memory ? -1 : tsw_tcp_send_all(introducer->fd, out.bytes, out.length, PEER_CONNECT_TIMEOUT_MS);
+    tsw_byte_buffer_free(&out);
+    for (int64_t deadline = tsw_clock_ms() + PEER_OPEN_WAIT_MS; sent == 0 && !introducer->holepunch_received; ) {
+        int64_t left = deadline - tsw_clock_ms();
+        tsw_wire_message message;
+        if (left <= 0 || tsw_peer_stream_wait(&introducer->stream, (int)left) <= 0 ||
+            tsw_peer_stream_next(&introducer->stream, introducer->bitfield_bytes, PEER_MESSAGE_TIMEOUT_MS, &message) != 0 ||
+            apply_state_message(introducer, &message) != 0) return -1;
+    }
+    const tsw_holepunch_message *answer = &introducer->holepunch;
+    if (sent != 0 || !introducer->holepunch_received) return -1;
+    if (answer->type == TSW_HOLEPUNCH_ERROR) {
+        fprintf(stderr, "tswarm: relay %s cannot introduce us to %s:%u (error %u)\n", introducer->endpoint, host, port, answer->error_code);
+        return -1;
+    }
+    if (answer->type != TSW_HOLEPUNCH_CONNECT || answer->is_v6 != rendezvous.is_v6 ||
+        memcmp(answer->ip, rendezvous.ip, rendezvous.is_v6 ? 16 : 4) != 0) return -1;   /* only ever the address we named */
+    *connect_port = answer->port;
+    return inet_ntop(answer->is_v6 ? AF_INET6 : AF_INET, answer->ip, connect_host, (socklen_t)capacity) ? 0 : -1;
+}
+
+/* BEP 55: the relay introduces us (both sides then send uTP SYNs: the target's opens its NAT to us). @return fd, -1. */
+static int connect_through_relay(const char *relay, const char *host, uint16_t port, const uint8_t key[20], uint64_t piece_count,
+                                 tsw_utp *utp) {
+    tsw_peer_source introducer;
+    tsw_peer_source_options over_utp = { .utp = utp, .utp_only = 1 };   /* so the relay sees our UDP endpoint */
+    char connect_host[INET6_ADDRSTRLEN];
+    uint16_t connect_port = 0;
+    int introduced = tsw_peer_source_open(&introducer, relay, key, piece_count, &over_utp) == 0 && introducer.remote.holepunch_id &&
+                     ask_introduction(&introducer, host, port, connect_host, sizeof connect_host, &connect_port) == 0;
+    tsw_peer_source_close(&introducer);
+    return introduced ? tsw_utp_connect(utp, connect_host, connect_port, PEER_CONNECT_TIMEOUT_MS) : -1;
+}
+
 int tsw_peer_source_open(tsw_peer_source *source, const char *endpoint, const uint8_t key[20], uint64_t piece_count,
                          const tsw_peer_source_options *options) {
+    return tsw_peer_source_open_via(source, endpoint, NULL, key, piece_count, options);
+}
+
+int tsw_peer_source_open_via(tsw_peer_source *source, const char *endpoint, const char *relay, const uint8_t key[20],
+                             uint64_t piece_count, const tsw_peer_source_options *options) {
     memset(source, 0, sizeof *source);
     source->pex_pool = options ? options->pex_pool : NULL;
     snprintf(source->endpoint, sizeof source->endpoint, "%s", endpoint);
@@ -123,6 +194,10 @@ int tsw_peer_source_open(tsw_peer_source *source, const char *endpoint, const ui
     int utp_only = options && options->utp && options->utp_only;
     source->fd = utp_only ? -1 : tsw_tcp_connect(host, port, PEER_CONNECT_TIMEOUT_MS);
     if (source->fd < 0 && options && options->utp) source->fd = tsw_utp_connect(options->utp, host, port, PEER_CONNECT_TIMEOUT_MS);
+    if (source->fd < 0 && relay && options && options->utp) {
+        source->fd = connect_through_relay(relay, host, port, key, piece_count, options->utp);
+        source->through_relay = source->fd >= 0;
+    }
     if (source->fd < 0 || exchange_handshakes(source, key, options ? options->listen_port : 0) != 0) {
         fprintf(stderr, "tswarm: peer %s: no connection or handshake refused\n", endpoint);
         return -1;

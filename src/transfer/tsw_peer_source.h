@@ -30,6 +30,7 @@ typedef struct {
     int            utp_only;      /* skip TCP (tests, and peers reachable only over uTP) */
 } tsw_peer_source_options;
 #include "../wire/tsw_extended_handshake.h"
+#include "../wire/tsw_holepunch_message.h"
 
 typedef struct {
     int                    fd;
@@ -44,6 +45,9 @@ typedef struct {
     int64_t                next_keepalive_ms;
     tsw_peer_pool         *pex_pool;
     char                   endpoint[128];
+    int                    through_relay;      /* reached by a BEP 55 holepunch */
+    int                    holepunch_received; /* a ut_holepunch message arrived (kept in holepunch) */
+    tsw_holepunch_message  holepunch;
 } tsw_peer_source;
 
 /**
@@ -57,11 +61,20 @@ int  tsw_peer_source_open(tsw_peer_source *source, const char *endpoint, const u
                           const tsw_peer_source_options *options);
 void tsw_peer_source_close(tsw_peer_source *source);
 
+/** As tsw_peer_source_open; when the peer cannot be reached and relay is given, asks the peer at relay (over uTP,
+ *  ut_holepunch rendezvous) to introduce us, then connects over uTP (BEP 55; needs options->utp). */
+int tsw_peer_source_open_via(tsw_peer_source *source, const char *endpoint, const char *relay, const uint8_t key[20],
+                             uint64_t piece_count, const tsw_peer_source_options *options);
+
 /** Fetches `count` piece-layer hashes (unverified) into layer. @return 0, or -1. */
 int tsw_peer_source_fetch_piece_layer(tsw_peer_source *source, const uint8_t root[32], uint64_t count, uint8_t *layer);
 
 /** Fetches a whole piece (unverified). @return 0, -1 transfer error, -2 the peer does not have it, -3 choked. */
 int tsw_peer_source_fetch_piece(tsw_peer_source *source, uint32_t piece_index, uint8_t *buffer, size_t piece_bytes);
+
+/** Reads the messages that arrive within timeout_ms (state, PEX, holepunch), sending a keep-alive when one is due.
+ *  @return 0, or -1 on error or close. */
+int tsw_peer_source_poll(tsw_peer_source *source, int timeout_ms);
 
 /** Reads messages (sending keep-alives) until the peer unchokes us. @return 0 unchoked, 1 still choked after
  *  timeout_ms, -1 on error. */
