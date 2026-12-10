@@ -89,7 +89,7 @@ static void read_licence(const tsw_json_document *document, tsw_hf_listing *list
     if (licence >= 0 && tsw_json_string_copy(document, licence, id, sizeof id) < 0) id[0] = '\0';
     long tags = tsw_json_object_find(document, 0, "tags");
     for (size_t i = 0; !id[0] && tags >= 0 && i < document->nodes[tags].child_count; i++) {
-        char tag[160];
+        char tag[136];   /* "license:" + at most 127 bytes of id */
         if (tsw_json_string_copy(document, tsw_json_child(document, (size_t)tags, i), tag, sizeof tag) > 8 &&
             strncmp(tag, "license:", 8) == 0)
             snprintf(id, sizeof id, "%s", tag + 8);

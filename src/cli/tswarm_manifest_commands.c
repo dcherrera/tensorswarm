@@ -110,7 +110,7 @@ static int collect_files(const char *root, const char *relative, int depth, path
         if (entry->d_name[0] == '.') continue;
         char child[4096], full[4096];
         snprintf(child, sizeof child, "%s%s%s", relative, relative[0] ? "/" : "", entry->d_name);
-        snprintf(full, sizeof full, "%s/%s", root, child);
+        if (snprintf(full, sizeof full, "%s/%s", root, child) >= (int)sizeof full) continue;
         struct stat link_status, status;
         if (lstat(full, &link_status) != 0 || stat(full, &status) != 0) continue;
         if (S_ISDIR(status.st_mode) && !S_ISLNK(link_status.st_mode)) result = collect_files(root, child, depth + 1, list);
