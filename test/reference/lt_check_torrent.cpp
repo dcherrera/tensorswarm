@@ -7,6 +7,8 @@
  *        Usage: lt_check_torrent verify <torrent> <dir>          the file in <dir> checks complete against the torrent
  *               lt_check_torrent download <torrent> <dir> <ip:port> [seconds]
  *                                                               downloads into an empty <dir> from that peer only
+ *               lt_check_torrent magnet <magnet uri> <dir> <ip:port> [seconds]
+ *                                                               the same, starting from the magnet alone (BEP 9)
  *        Prints one result line; exit 0 on success.
  *
  * @status None
@@ -15,6 +17,7 @@
  */
 
 #include <libtorrent/alert_types.hpp>
+#include <libtorrent/magnet_uri.hpp>
 #include <libtorrent/session.hpp>
 #include <libtorrent/torrent_handle.hpp>
 #include <libtorrent/torrent_info.hpp>
@@ -62,36 +65,47 @@ bool wait_for_seeding(lt::session &session, lt::torrent_handle &handle, int seco
 
 int main(int argc, char **argv) {
     std::string mode = argc > 1 ? argv[1] : "";
-    if (!((mode == "verify" && argc == 4) || (mode == "download" && (argc == 5 || argc == 6)))) {
-        std::cerr << "usage: lt_check_torrent verify <torrent> <dir> | download <torrent> <dir> <ip:port> [seconds]\n";
+    bool fetch = mode == "download" || mode == "magnet";
+    if (!((mode == "verify" && argc == 4) || (fetch && (argc == 5 || argc == 6)))) {
+        std::cerr << "usage: lt_check_torrent verify <torrent> <dir> | download <torrent> <dir> <ip:port> [seconds]\n"
+                     "       lt_check_torrent magnet <magnet uri> <dir> <ip:port> [seconds]\n";
         return 2;
     }
     lt::error_code error;
-    auto info = std::make_shared<lt::torrent_info>(std::string(argv[2]), error);
-    if (error) {
-        std::cout << "libtorrent refused the torrent: " << error.message() << "\n";
-        return 1;
+    lt::add_torrent_params params;
+    if (mode == "magnet") {
+        params = lt::parse_magnet_uri(argv[2], error);   /* no info dict: libtorrent fetches it over BEP 9 */
+        if (error) {
+            std::cout << "libtorrent refused the magnet: " << error.message() << "\n";
+            return 1;
+        }
+    } else {
+        params.ti = std::make_shared<lt::torrent_info>(std::string(argv[2]), error);
+        if (error) {
+            std::cout << "libtorrent refused the torrent: " << error.message() << "\n";
+            return 1;
+        }
     }
     lt::session session(quiet_session());
-    lt::add_torrent_params params;
-    params.ti = info;
     params.save_path = argv[3];
     lt::torrent_handle handle = session.add_torrent(params, error);
     if (error) {
         std::cout << "libtorrent cannot add the torrent: " << error.message() << "\n";
         return 1;
     }
-    if (mode == "download") {
+    if (fetch) {
         std::string endpoint = argv[4];
         size_t colon = endpoint.rfind(':');
         auto address = boost::asio::ip::make_address(endpoint.substr(0, colon));
         handle.connect_peer(lt::tcp::endpoint(address, (unsigned short)std::stoi(endpoint.substr(colon + 1))));
     }
-    int seconds = mode == "download" && argc == 6 ? std::stoi(argv[5]) : 120;
+    int seconds = fetch && argc == 6 ? std::stoi(argv[5]) : 120;
     bool seeding = wait_for_seeding(session, handle, seconds, mode == "verify");
     lt::torrent_status status = handle.status();
+    std::shared_ptr<const lt::torrent_info> info = handle.torrent_file();
     std::cout << mode << ": " << (seeding ? "complete" : "incomplete") << ", " << status.total_done << " of "
-              << info->total_size() << " bytes, " << status.total_payload_download << " downloaded, v2 infohash "
-              << info->info_hashes().v2 << "\n";
+              << (info ? info->total_size() : -1) << " bytes, " << status.total_payload_download
+              << " downloaded, metadata " << (info ? "received" : "missing") << ", v2 infohash "
+              << status.info_hashes.v2 << "\n";
     return seeding ? 0 : 1;
 }

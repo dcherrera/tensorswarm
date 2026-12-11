@@ -47,6 +47,16 @@ trackers or creation date, so the bytes depend only on the file and the web seed
 holders under `K_v2` and saves the file under the name `H`. Checked with libtorrent 2.1: it accepts the torrent,
 checks the file complete, and downloads it from `tswarm seed` (`test/reference/lt_check_export.sh`).
 
+### 2.2 Magnet links
+
+`tswarm magnet` prints, per file, `magnet:?xt=urn:btmh:1220<infohash_v2 hex>&dn=<name>&xl=<size>`, then `&ws=` per web
+seed and `&x.pe=<host:port>` per peer given (`dn`, `ws` percent-encoded; `x.pe` as is). `dn` is the manifest path
+for a model file, else the base name. v2 only: there is no v1 torrent, so no `btih`. A stock client holding only the
+magnet asks a holder for the info dict over BEP 9 (section 4.9), checks its SHA-256 against the infohash, then asks
+for the piece layer with proofs up to the root (BEP 52, section 4.2). Checked with libtorrent 2.1.3: magnet plus our
+seeder as its one peer, DHT off, for 1 B to 2 GiB + 4 MiB + 1 (514 pieces, an uncle hash above the 512-hash range),
+byte-equal (`test/reference/lt_check_magnet.sh`).
+
 ## 3. Lookup keys
 
 | Key | Value (20 bytes) | Who announces |
@@ -65,7 +75,9 @@ BEP 3 handshake (68 bytes): `\x13BitTorrent protocol`, 8 reserved bytes with the
 ### 4.1 Extended handshake (BEP 10, message 20, extended id 0)
 
 ```
-{ "m": { "tsw_get": 1 },
+{ "m": { "tsw_get": 1, "ut_holepunch": 3, "ut_metadata": 4, "ut_pex": 2 },   ut_metadata only with a record
+  "metadata_size": <bytes of the canonical info dict>,   only with a record (BEP 9)
+  "p": <listen port>,   optional
   "reqq": <requests the sender accepts in flight>,
   "tsw": { "manifests": [ <32-byte id>, ... ],   ≤ 32, optional
            "root": <32 bytes>, "sha256": <32 bytes>, "size": <integer> },   absent on a manifest connection
@@ -91,7 +103,11 @@ unknown keys are ignored). `manifests` lists manifests the sender serves; `m.tsw
 
 Hash messages (BEP 52) carry a 48-byte header: `pieces root` (32), then big-endian u32 `base layer`, `index`,
 `length`, `proof layers`; `hashes` appends `length` hashes and the proof hashes. The piece layer of a 4 MiB-piece file
-is base layer 8 (16 KiB × 2⁸).
+is base layer 8 (16 KiB × 2⁸). A seeder answers requests at base layer 8 only: `length` a power of two in
+[2, 512], `index` a multiple of it and inside the layer, `proof layers` below the tree height (layers above the piece
+layer). The answer is the `length` hashes (padding hashes past the last piece), then one uncle per proof layer from
+layer log2(`length`) up, i.e. max(0, `proof layers` − log2(`length`) + 1) hashes: the layers inside the requested
+range are omitted but counted, as libtorrent reads BEP 52. Anything else gets `hash reject`.
 
 ### 4.3 Connections and `tsw_get`
 
@@ -167,6 +183,20 @@ the connect. Seeder behind a NAT: it keeps up to 2 uTP links to relays (`--relay
 find unless a port mapping succeeded; `--no-relay-links`), says `p` and not interested, sends keep-alives, and on a
 connect starts a uTP connection to the endpoint (at most 10 per minute per link), which opens its NAT so the
 downloader's SYN gets through. `--test-unreachable` (tests) emulates a port-restricted NAT on one machine.
+
+### 4.9 Metadata (BEP 9)
+
+On a file connection the seeder offers `m.ut_metadata` (id 4) and `metadata_size` and serves its canonical info dict
+(section 2), which is a few hundred bytes, so one piece:
+
+```
+request  { "msg_type": 0, "piece": n }
+data     { "msg_type": 1, "piece": n, "total_size": N } followed by the piece's bytes
+reject   { "msg_type": 2, "piece": n }
+```
+Sent under the receiver's `m.ut_metadata` id. Pieces are 16 KiB; a piece past the info dict gets `reject`. Received
+bodies are decoded with keys in any order; `0 < total_size ≤ 1 MiB`, a data piece is exactly its length, a request or
+reject carries nothing after the dict; an unknown `msg_type` is ignored (BEP 9).
 
 ## 5. Verification
 

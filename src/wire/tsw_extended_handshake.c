@@ -2,7 +2,8 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file tsw_extended_handshake.c
- * @brief Implementation of the extended handshake: {m: {tsw_get}, reqq, tsw: {manifests, root, sha256, size}, v}.
+ * @brief Implementation of the extended handshake: {m: {tsw_get, ut_holepunch, ut_metadata?, ut_pex},
+ *        metadata_size?, p?, reqq, tsw: {manifests, root, sha256, size}, v}.
  *
  * @status None
  * @issues None
@@ -10,6 +11,7 @@
  */
 
 #include "tsw_extended_handshake.h"
+#include "tsw_metadata_message.h"
 #include "../bencode/tsw_bencode.h"
 
 #include <string.h>
@@ -20,6 +22,15 @@ int tsw_extended_handshake_encode(const tsw_file_record *record, uint32_t reques
                                   const uint8_t (*manifest_ids)[32], int manifest_count, uint16_t listen_port,
                                   tsw_byte_buffer *out) {
     if (manifest_count > TSW_HANDSHAKE_MAX_MANIFESTS) manifest_count = TSW_HANDSHAKE_MAX_MANIFESTS;
+    size_t metadata_size = 0;
+    if (record) {   /* BEP 9: what a magnet-only client must fetch */
+        tsw_byte_buffer info;
+        tsw_byte_buffer_init(&info);
+        int encoded = tsw_file_record_encode_info_dict(record, &info);
+        metadata_size = info.length;
+        tsw_byte_buffer_free(&info);
+        if (encoded != 0) return -1;
+    }
     tsw_bencode_writer writer;
     tsw_bencode_writer_init(&writer, out);
     tsw_bencode_begin_dict(&writer);
@@ -29,9 +40,17 @@ int tsw_extended_handshake_encode(const tsw_file_record *record, uint32_t reques
     tsw_bencode_write_integer(&writer, TSW_GET_LOCAL_EXTENSION_ID);
     tsw_bencode_write_key(&writer, "ut_holepunch");
     tsw_bencode_write_integer(&writer, TSW_HOLEPUNCH_LOCAL_EXTENSION_ID);
+    if (record) {
+        tsw_bencode_write_key(&writer, "ut_metadata");
+        tsw_bencode_write_integer(&writer, TSW_METADATA_LOCAL_EXTENSION_ID);
+    }
     tsw_bencode_write_key(&writer, "ut_pex");
     tsw_bencode_write_integer(&writer, TSW_PEX_LOCAL_EXTENSION_ID);
     tsw_bencode_end(&writer);
+    if (record) {
+        tsw_bencode_write_key(&writer, "metadata_size");
+        tsw_bencode_write_integer(&writer, (int64_t)metadata_size);
+    }
     if (listen_port) {
         tsw_bencode_write_key(&writer, "p");
         tsw_bencode_write_integer(&writer, listen_port);
@@ -82,6 +101,7 @@ static void decode_extension_ids(const tsw_bencode_document *document, tsw_exten
     handshake->tsw_get_id = (uint8_t)bounded_integer(document, names, "tsw_get", 1, 255);
     handshake->pex_id = (uint8_t)bounded_integer(document, names, "ut_pex", 1, 255);
     handshake->holepunch_id = (uint8_t)bounded_integer(document, names, "ut_holepunch", 1, 255);
+    handshake->metadata_id = (uint8_t)bounded_integer(document, names, "ut_metadata", 1, 255);
 }
 
 static void decode_manifests(const tsw_bencode_document *document, long tsw, tsw_extended_handshake *handshake) {
@@ -105,6 +125,7 @@ int tsw_extended_handshake_decode(const uint8_t *body, size_t length, tsw_extend
         handshake->request_queue_depth = (uint32_t)nodes[queue].integer;
     decode_extension_ids(&document, handshake);
     handshake->listen_port = (uint16_t)bounded_integer(&document, 0, "p", 1, 65535);
+    handshake->metadata_size = (uint32_t)bounded_integer(&document, 0, "metadata_size", 1, TSW_METADATA_MAX_SIZE);
 
     long record = tsw_bencode_dict_find(&document, 0, "tsw");
     if (record < 0 || nodes[record].type != TSW_BENCODE_DICT) return 0;

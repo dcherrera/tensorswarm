@@ -63,10 +63,16 @@ Downloads go to `~/TensorSwarm/`. Settings (seeding, caps, DHT, LAN discovery, p
 
 ## Stock BitTorrent clients
 
+    tswarm magnet <file>... [--web URL]... [--peer HOST:PORT]...   # one magnet link per file
+    tswarm magnet --manifest-file M                                # every file of a model
     tswarm export-torrent <file> -o file.torrent [--web URL]
 
-The torrent is BitTorrent v2 only (qBittorrent, Deluge and other libtorrent 2.x clients). The client saves the file
-under its sha256 and finds TensorSwarm peers through the same DHT key.
+Magnet links work in any BitTorrent v2 client (qBittorrent, Deluge and other libtorrent 2.x clients; Transmission
+does not take v2-only torrents): the client asks a TensorSwarm seeder for the torrent, then downloads and can seed the
+bytes. Both are v2 only; there is no v1 (`btih`) form. The client saves the file under its sha256 and finds
+TensorSwarm peers through the same DHT key. A magnet carries only the bytes: publisher names, the Ingot form and model
+manifests (licence, file list) need `tswarm:` links. A file in a manifest built without local copies (`from-hf`
+without `--local`) has no root yet, so it gets no magnet.
 
 ## Files and state
 

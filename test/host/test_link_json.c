@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file test_link_json.c
- * @brief Host tests for links (tswarm:f/m/k, magnet btmh), the strict JSON parser and the Hugging Face readers.
+ * @brief Host tests for links (tswarm:f/m/k, magnet btmh; magnet formatting), the strict JSON parser and the Hugging Face readers.
  *
  * @status None
  * @issues None
@@ -66,6 +66,24 @@ static int json_ok(const char *text) {
     tsw_json_node nodes[64];
     tsw_json_document document = { nodes, 64, 0 };
     return tsw_json_parse((const uint8_t *)text, strlen(text), &document) == 0;
+}
+
+/* tsw_link_format_magnet: our own parser reads back the infohash, size, web seeds and peers; the buffer is bounded. */
+static void test_magnet_format(void) {
+    uint8_t infohash[32];
+    memset(infohash, 0xab, sizeof infohash);
+    const char *webs[] = { "https://example.com/a?x=1&y=2" };
+    const char *peers[] = { "10.0.0.7:6881", "[2001:db8::1]:6881" };
+    char text[1024];
+    TSW_CHECK(tsw_link_format_magnet(infohash, 4194305, "dir/a&b c", webs, 1, peers, 2, text, sizeof text) == 0);
+    TSW_CHECK(strstr(text, "&dn=dir%2Fa%26b%20c&xl=4194305&ws=https%3A%2F%2Fexample.com%2Fa%3Fx%3D1%26y%3D2") != NULL);
+    TSW_CHECK(strstr(text, "&x.pe=10.0.0.7:6881&x.pe=[2001:db8::1]:6881") != NULL);
+    tsw_link link;
+    TSW_CHECK(tsw_link_parse(text, &link) == 0 && link.kind == TSW_LINK_MAGNET && link.has_size && link.size == 4194305);
+    TSW_CHECK(memcmp(link.hash, infohash, 32) == 0 && link.web_count == 1 && link.peer_count == 2);
+    TSW_CHECK(strcmp(link.web[0], webs[0]) == 0 && strcmp(link.peers[1], peers[1]) == 0);
+    TSW_CHECK(tsw_link_format_magnet(infohash, 1, NULL, NULL, 0, NULL, 0, text, sizeof text) == 0 && !strstr(text, "dn="));
+    TSW_CHECK(tsw_link_format_magnet(infohash, 1, "name", webs, 1, NULL, 0, text, 120) == -1);   /* does not fit */
 }
 
 static void test_json(void) {
@@ -143,6 +161,7 @@ static void test_hf(void) {
 int main(void) {
     test_links();
     test_json();
+    test_magnet_format();
     test_hf();
     return TSW_TEST_REPORT("test_link_json");
 }

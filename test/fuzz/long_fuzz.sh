@@ -8,7 +8,7 @@
 set -u
 SECONDS_PER_TARGET=${1:-600}
 [ $# -gt 0 ] && shift
-TARGETS=${*:-"bencode wire_message dht manifest link json tsw_get ingot lsd pex utp natpmp upnp holepunch control key_set release signature"}
+TARGETS=${*:-"bencode wire_message dht manifest link json tsw_get metadata ingot lsd pex utp natpmp upnp holepunch control key_set release signature"}
 if [ -z "${LIBFUZZER_CC:-}" ]; then
     if [ -x /opt/homebrew/opt/llvm/bin/clang ]; then LIBFUZZER_CC=/opt/homebrew/opt/llvm/bin/clang; else LIBFUZZER_CC=clang; fi
 fi

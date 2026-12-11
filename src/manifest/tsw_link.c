@@ -170,3 +170,45 @@ int tsw_link_format_file(const uint8_t sha256[32], uint64_t size, const uint8_t 
                            root ? root_hex : "");
     return written > 0 && (size_t)written < capacity ? 0 : -1;
 }
+
+/* Appends text, percent-encoding every byte outside RFC 3986 unreserved and `keep`. @return 0, or -1 when full. */
+static int append_encoded(char *out, size_t capacity, size_t *used, const char *text, const char *keep) {
+    static const char digits[] = "0123456789ABCDEF";
+    for (; *text; text++) {
+        unsigned char c = (unsigned char)*text;
+        int plain = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || strchr("-._~", c) ||
+                    (keep && strchr(keep, c));
+        if (*used + (plain ? 1 : 3) >= capacity) return -1;
+        if (plain) {
+            out[(*used)++] = (char)c;
+        } else {
+            out[(*used)++] = '%';
+            out[(*used)++] = digits[c >> 4];
+            out[(*used)++] = digits[c & 15];
+        }
+    }
+    out[*used] = '\0';
+    return 0;
+}
+
+int tsw_link_format_magnet(const uint8_t infohash[32], uint64_t size, const char *name, const char *const *webs,
+                           int web_count, const char *const *peers, int peer_count, char *out, size_t capacity) {
+    char hex[65];
+    tsw_hex_encode(infohash, 32, hex);
+    int written = snprintf(out, capacity, "magnet:?xt=urn:btmh:1220%s", hex);
+    if (written <= 0 || (size_t)written >= capacity) return -1;
+    size_t used = (size_t)written;
+    if (name && name[0] && (append_encoded(out, capacity, &used, "&dn=", "&=") != 0 ||
+                            append_encoded(out, capacity, &used, name, NULL) != 0))
+        return -1;
+    written = snprintf(out + used, capacity - used, "&xl=%llu", (unsigned long long)size);
+    if (written <= 0 || (size_t)written >= capacity - used) return -1;
+    used += (size_t)written;
+    for (int i = 0; i < web_count; i++)
+        if (append_encoded(out, capacity, &used, "&ws=", "&=") != 0 || append_encoded(out, capacity, &used, webs[i], NULL) != 0)
+            return -1;
+    for (int i = 0; i < peer_count; i++)   /* libtorrent reads x.pe without unescaping: keep host:port as is */
+        if (append_encoded(out, capacity, &used, "&x.pe=", "&=") != 0 || append_encoded(out, capacity, &used, peers[i], ":[]") != 0)
+            return -1;
+    return 0;
+}

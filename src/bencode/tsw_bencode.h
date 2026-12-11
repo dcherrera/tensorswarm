@@ -50,6 +50,11 @@ int tsw_bencode_decode(const uint8_t *input, size_t length, tsw_bencode_document
  *  refused. Never use it for anything that is hashed (records, info dicts, manifests). */
 int tsw_bencode_decode_unsorted(const uint8_t *input, size_t length, tsw_bencode_document *document);
 
+/** As tsw_bencode_decode_unsorted, but the value may be followed by other bytes (BEP 9 `ut_metadata` data follows
+ *  its dict); *consumed gets the value's length. @return 0, or -1. */
+int tsw_bencode_decode_prefix_unsorted(const uint8_t *input, size_t length, tsw_bencode_document *document,
+                                       size_t *consumed);
+
 /** Value node for `key` in the dict at node_index, or -1 when absent or not a dict. */
 long tsw_bencode_dict_find(const tsw_bencode_document *document, size_t node_index, const char *key);
 

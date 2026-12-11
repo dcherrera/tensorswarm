@@ -3,7 +3,7 @@
 /**
  * @file tsw_seeder.c
  * @brief Implementation of the seeder: handshake routing (file or manifest), record, bitfield, blocks, piece-layer
- *        hashes and `tsw_get` manifest pieces.
+ *        hashes with proofs, the info dict over `ut_metadata` and `tsw_get` manifest pieces.
  *
  * @status None
  * @issues None
@@ -24,6 +24,8 @@
 #include "tsw_rate_limiter.h"
 #include "tsw_relay.h"
 #include "../wire/tsw_holepunch_message.h"
+#include "../wire/tsw_metadata_message.h"
+#include "../hash/tsw_piece_tree.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -69,6 +71,7 @@ struct tsw_seeder {
     tsw_rate_limiter   upload_limiter;
     tsw_monthly_upload monthly;
     uint64_t          *file_uploaded;   /* per file, this session */
+    tsw_piece_tree    *piece_trees;     /* per file: the tree above its piece layer (empty for one piece), for proofs */
     uint8_t            connection_ips[SEEDER_MAX_CONNECTIONS][16];
     int                connection_ip_used[SEEDER_MAX_CONNECTIONS];
     int                connections;
@@ -164,6 +167,7 @@ typedef struct {
     uint8_t                peer_get_id;   /* the peer's id for tsw_get, from its extended handshake */
     uint8_t                peer_pex_id;   /* the peer's id for ut_pex; 0: it does not take PEX */
     uint8_t                peer_holepunch_id;   /* the peer's id for ut_holepunch; 0: not supported */
+    uint8_t                peer_metadata_id;    /* the peer's id for ut_metadata (BEP 9); 0: not supported */
     int                    relay_slot;    /* its seeder->relay entry, or -1 */
     int                    datagram;      /* came over uTP: source_port is its UDP endpoint */
     uint16_t               source_port;
@@ -218,28 +222,18 @@ static int send_block(seeder_connection *connection, const tsw_wire_message *req
     return send_buffer(connection->fd, &connection->out);
 }
 
-static int hash_request_is_servable(const tsw_served_file *served, const tsw_wire_hash_request *request) {
-    uint32_t length = request->length;
-    if (!served->piece_layer || memcmp(request->pieces_root, served->record.pieces_root, 32) != 0) return 0;
-    if (request->base_layer != SEEDER_PIECE_LEVEL || request->proof_layers != 0) return 0;
-    if (length < 2 || length > TSW_WIRE_MAX_HASHES || (length & (length - 1)) || request->index % length) return 0;
-    return request->index < served->piece_layer_count;
-}
-
+/* BEP 52 hash request at the piece layer, with proofs up to the root when asked (a magnet client knows only the
+ * root). Anything else is rejected, as BEP 52 allows for base layers other than leaf and piece. */
 static int send_hashes(seeder_connection *connection, const tsw_wire_hash_request *request) {
     const tsw_served_file *served = connection->file;
-    if (!hash_request_is_servable(served, request)) {
-        tsw_wire_append_hash_message(&connection->out, TSW_WIRE_HASH_REJECT, request, NULL, 0);
-        return send_buffer(connection->fd, &connection->out);
-    }
-    uint8_t hashes[TSW_WIRE_MAX_HASHES * 32], padding[32];
-    tsw_merkle_padding_hash(SEEDER_PIECE_LEVEL, padding);
-    for (uint32_t i = 0; i < request->length; i++) {
-        uint64_t position = (uint64_t)request->index + i;
-        const uint8_t *hash = position < served->piece_layer_count ? served->piece_layer + position * 32 : padding;
-        memcpy(hashes + i * 32, hash, 32);
-    }
-    tsw_wire_append_hash_message(&connection->out, TSW_WIRE_HASHES, request, hashes, request->length);
+    const tsw_piece_tree *tree = &connection->seeder->piece_trees[connection->file_index];
+    uint8_t hashes[(TSW_WIRE_MAX_HASHES + TSW_MERKLE_MAX_LEVELS) * 32];   /* the range, then at most one uncle per layer */
+    int count = -1;
+    if (memcmp(request->pieces_root, served->record.pieces_root, 32) == 0 && request->base_layer == SEEDER_PIECE_LEVEL)
+        count = tsw_piece_tree_answer(tree, request->index, request->length, request->proof_layers, hashes,
+                                      sizeof hashes / 32);
+    if (count < 0) tsw_wire_append_hash_message(&connection->out, TSW_WIRE_HASH_REJECT, request, NULL, 0);
+    else tsw_wire_append_hash_message(&connection->out, TSW_WIRE_HASHES, request, hashes, (size_t)count);
     return send_buffer(connection->fd, &connection->out);
 }
 
@@ -273,6 +267,35 @@ static int answer_manifest_request(seeder_connection *connection, const tsw_wire
     if (encoded == 0) tsw_wire_append_extended(&connection->out, connection->peer_get_id, body.bytes, body.length);
     tsw_byte_buffer_free(&body);
     return encoded == 0 ? send_buffer(connection->fd, &connection->out) : -1;
+}
+
+/* BEP 9: answers one ut_metadata request with the canonical info dict (one piece today) or a reject. Data and reject
+ * messages are ignored (we never ask), as are unknown types. */
+static int answer_metadata_request(seeder_connection *connection, const tsw_wire_message *message) {
+    tsw_metadata_message request, reply;
+    int decoded = tsw_metadata_decode(message->payload, message->payload_length, &request);
+    if (decoded < 0) return -1;
+    if (decoded > 0 || request.type != TSW_METADATA_REQUEST || connection->peer_metadata_id == 0) return 0;
+    tsw_byte_buffer info, body;
+    tsw_byte_buffer_init(&info);
+    tsw_byte_buffer_init(&body);
+    int result = tsw_file_record_encode_info_dict(&connection->file->record, &info);
+    memset(&reply, 0, sizeof reply);
+    reply.piece = request.piece;
+    reply.type = TSW_METADATA_REJECT;
+    if (result == 0 && request.piece < tsw_metadata_piece_count((uint32_t)info.length)) {
+        size_t start = (size_t)request.piece * TSW_METADATA_PIECE_SIZE;
+        reply.type = TSW_METADATA_DATA;
+        reply.total_size = (uint32_t)info.length;
+        reply.data = info.bytes + start;
+        reply.data_length = info.length - start < TSW_METADATA_PIECE_SIZE ? info.length - start : TSW_METADATA_PIECE_SIZE;
+    }
+    if (result == 0) result = tsw_metadata_encode(&reply, &body);
+    if (result == 0) charge_upload(connection, body.length, 0);
+    if (result == 0) tsw_wire_append_extended(&connection->out, connection->peer_metadata_id, body.bytes, body.length);
+    tsw_byte_buffer_free(&info);
+    tsw_byte_buffer_free(&body);
+    return result == 0 ? send_buffer(connection->fd, &connection->out) : -1;
 }
 
 static int send_opening(seeder_connection *connection, int extensions) {
@@ -451,6 +474,7 @@ static int handle_message(seeder_connection *connection, const tsw_wire_message 
         connection->peer_get_id = remote.tsw_get_id;
         connection->peer_pex_id = remote.pex_id;
         connection->peer_holepunch_id = remote.holepunch_id;
+        connection->peer_metadata_id = remote.metadata_id;
         if (connection->file && remote.listen_port && connection->known_slot < 0) remember_peer(connection, remote.listen_port);
         if (connection->file)
             connection->relay_slot = tsw_relay_join(connection->seeder->relay, connection->relay_slot, connection->ip,
@@ -463,6 +487,8 @@ static int handle_message(seeder_connection *connection, const tsw_wire_message 
     if (message->type == TSW_WIRE_EXTENDED && message->extended_id == TSW_GET_LOCAL_EXTENSION_ID)
         return answer_manifest_request(connection, message);
     if (!connection->file) return 0;   /* manifest connection: nothing else to serve */
+    if (message->type == TSW_WIRE_EXTENDED && message->extended_id == TSW_METADATA_LOCAL_EXTENSION_ID)
+        return answer_metadata_request(connection, message);
     if (message->type == TSW_WIRE_INTERESTED || message->type == TSW_WIRE_NOT_INTERESTED) {
         pthread_mutex_lock(&connection->seeder->lock);
         tsw_choker_set_interested(&connection->seeder->choker, connection->choker_slot,
@@ -557,6 +583,24 @@ static void *connection_thread(void *argument) {
     return NULL;
 }
 
+static void free_piece_trees(tsw_seeder *seeder) {
+    for (size_t i = 0; seeder->piece_trees && i < seeder->set.file_count; i++) tsw_piece_tree_free(&seeder->piece_trees[i]);
+    free(seeder->piece_trees);
+    seeder->piece_trees = NULL;
+}
+
+/* The tree above each piece layer (files of one piece have none), so hash requests can carry proofs. @return 0, or -1. */
+static int build_piece_trees(tsw_seeder *seeder) {
+    seeder->piece_trees = calloc(seeder->set.file_count + 1, sizeof *seeder->piece_trees);
+    if (!seeder->piece_trees) return -1;
+    for (size_t i = 0; i < seeder->set.file_count; i++) {
+        const tsw_served_file *file = &seeder->set.files[i];
+        if (file->piece_layer_count < 2) continue;
+        if (tsw_piece_tree_build(file->piece_layer, file->piece_layer_count, SEEDER_PIECE_LEVEL, &seeder->piece_trees[i]) != 0) return -1;
+    }
+    return 0;
+}
+
 tsw_seeder *tsw_seeder_new(const tsw_seed_set *set, const tsw_seed_caps *caps, const char *monthly_path) {
     tsw_seeder *seeder = calloc(1, sizeof *seeder);
     if (!seeder) return NULL;
@@ -569,7 +613,8 @@ tsw_seeder *tsw_seeder_new(const tsw_seed_set *set, const tsw_seed_caps *caps, c
     }
     seeder->file_uploaded = calloc(seeder->set.file_count + 1, sizeof *seeder->file_uploaded);
     seeder->relay = tsw_relay_new(SEEDER_MAX_CONNECTIONS);
-    if (!seeder->file_uploaded || !seeder->relay) {
+    if (!seeder->file_uploaded || !seeder->relay || build_piece_trees(seeder) != 0) {
+        free_piece_trees(seeder);
         free(seeder->file_uploaded);
         tsw_relay_free(seeder->relay);
         free(seeder);
@@ -713,6 +758,7 @@ void tsw_seeder_free(tsw_seeder *seeder) {
     tsw_rate_limiter_destroy(&seeder->upload_limiter);
     pthread_cond_destroy(&seeder->changed);
     pthread_mutex_destroy(&seeder->lock);
+    free_piece_trees(seeder);
     free(seeder->file_uploaded);
     tsw_relay_free(seeder->relay);
     free(seeder);

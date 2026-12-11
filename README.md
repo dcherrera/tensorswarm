@@ -22,14 +22,14 @@ through the existing BitTorrent Mainline DHT; publishers can host files over HTT
 **What works today:** fetch a file or a whole model by sha256 from peers and web seeds, every piece verified; peers
 found through the Mainline DHT, the LAN (LSD) and PEX; TCP and uTP, NAT holepunching (BEP 55), opt-in port mapping;
 seeding with rate, volume, ratio and schedule caps; model manifests with the licence shown before download; the Ingot
-compressed form (decoded to the exact original); a daemon with a browser and native UI; privacy modes; `.torrent`
-export for stock v2 clients. Pantheon Local can install its catalog models over TensorSwarm.
+compressed form (decoded to the exact original); a daemon with a browser and native UI; privacy modes; magnet links
+and `.torrent` export for stock v2 clients. Pantheon Local can install its catalog models over TensorSwarm.
 
 **Not yet:** tested across real home NATs and networks (gates pending), transport encryption, an external security
 review, released binaries. Wire formats may still change before the first release.
 
 **Roadmap:** hardening (long fuzzing, security review), optional encryption (Noise, hybrid X25519 + ML-KEM-768),
-magnet links, then a first tagged release.
+then a first tagged release.
 
 **Try it** (builds on macOS and Linux, arm64 or x86-64):
 
@@ -53,6 +53,7 @@ C11, no dependencies beyond libc and the curl command; the Ingot decoder comes f
 
     tswarm record <file>                       # sha256, size, BEP 52 pieces root, canonical v2 infohash
     tswarm export-torrent <file> [-o T] [--web URL]...   # the canonical v2 .torrent for stock clients
+    tswarm magnet <file>... | --manifest-file M      # v2 magnet links: any v2 client can fetch from our seeders
     tswarm seed <file> --listen 6881           # serve a file to peers
     tswarm get <sha256> --size N -o PATH \
         [--root HEX] [--peer HOST:PORT]... [--web URL]... [--web-streams N] [--web-floor RATE] [--web-race]
@@ -68,6 +69,9 @@ C11, no dependencies beyond libc and the curl command; the Ingot decoder comes f
     tswarm publish M --key KEYS --name NAME                       # sign NAME -> M; `seed --manifest M` announces it
     tswarm resolve tswarm:k/<key set id>/<name>                   # newest verified manifest of a name
     tswarm get tswarm:k/<key set id>/<name> -o DIR                # resolve, then get that model
+
+Magnet links (`tswarm magnet`) work in any BitTorrent v2 client, which can then download and seed the bytes from
+TensorSwarm peers. Publisher names, the Ingot form and model manifests (licence, file list) need `tswarm:` links.
 
 Peers come first: a web seed takes only pieces no peer can serve, helps while peers together deliver under
 `--web-floor` (default 1M per second, judged over 10-second windows) and joins the endgame (`--web-race`: no preference).

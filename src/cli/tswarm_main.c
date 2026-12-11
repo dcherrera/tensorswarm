@@ -17,6 +17,7 @@
 #include "../transfer/tsw_seeder.h"
 #include "tswarm_daemon_client.h"
 #include "tswarm_dht_commands.h"
+#include "tswarm_magnet_command.h"
 #include "tswarm_manifest_commands.h"
 #include "tswarm_model_commands.h"
 #include "tswarm_progress.h"
@@ -38,6 +39,7 @@ static int print_usage(void) {
     fprintf(stderr,
             "usage: tswarm record <file>\n"
             "       tswarm export-torrent <file> [-o OUT.torrent] [--web URL]...   (canonical v2 .torrent for stock clients)\n"
+            "       tswarm magnet <file>... | --manifest-file M | tswarm:f/...   (v2 magnet links for stock clients)\n"
             "       tswarm seed <file> [seeding options] [DHT options]\n"
             "       tswarm get <sha256 | tswarm:f/... | magnet:?...> --size N -o PATH [--root HEX] [--peer HOST:PORT]... [--web URL]... [--progress]\n"
             "       tswarm get tswarm:m/<id> | --manifest-file M  -o DIR [--peer HOST:PORT]... [--no-hf-web]\n"
@@ -341,6 +343,7 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     if (argc == 3 && strcmp(argv[1], "record") == 0) return run_record_command(argv[2]);
     if (argc >= 3 && strcmp(argv[1], "export-torrent") == 0) return run_export_torrent_command(argc, argv);
+    if (argc >= 3 && strcmp(argv[1], "magnet") == 0) return tswarm_magnet_command(argc, argv);
     if (argc >= 3 && strcmp(argv[1], "seed") == 0)
         return has_argument(argc, argv, "--manifest") || has_argument(argc, argv, "--file") ? tswarm_seed_model_command(argc, argv) : run_seed_command(argc, argv);
     if (argc >= 3 && strcmp(argv[1], "get") == 0 && strncmp(argv[2], "tswarm:k/", 9) == 0) return tswarm_get_name_command(argc, argv);
