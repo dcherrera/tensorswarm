@@ -5,7 +5,39 @@ publisher already posts (for example the LFS sha256 on Hugging Face), so every d
 publisher's own hash. Pieces are verified as they arrive with BitTorrent v2 (BEP 52) Merkle roots; peers are found
 through the existing BitTorrent Mainline DHT; publishers can host files over HTTP as web seeds.
 
-Status: early development (Phase 8: hardening). Not released. User guide: [docs/user-guide.md](docs/user-guide.md).
+## What it is / what it isn't
+
+- **It is** a way to keep model weights available and provably original: any copy, from any peer or mirror, is checked
+  against the hash the publisher posted, piece by piece. Hugging Face, a vendor site or a home server become web
+  seeds; peers fill in when they are slow or gone.
+- **Any publisher can sign.** A publisher (a lab, a quantizer, a finetuner) makes its own key and signs release records
+  under it (Ed25519 + ML-DSA-65, both required). A name like `tswarm:k/<key>/<name>` resolves to that publisher's newest
+  release. Nobody approves publishers; you choose whose key you trust.
+- **It isn't an anonymity tool.** Like any BitTorrent client, peers see your IP address, and anyone who looks a file up
+  on the DHT sees that you hold it. `--mode leech` stops announcing and seeding; `--mode web` talks only to web seeds.
+- **It isn't a hosting service.** There is no TensorSwarm server; files stay where their owners and seeders keep them.
+
+## Status: alpha
+
+**What works today:** fetch a file or a whole model by sha256 from peers and web seeds, every piece verified; peers
+found through the Mainline DHT, the LAN (LSD) and PEX; TCP and uTP, NAT holepunching (BEP 55), opt-in port mapping;
+seeding with rate, volume, ratio and schedule caps; model manifests with the licence shown before download; the Ingot
+compressed form (decoded to the exact original); a daemon with a browser and native UI; privacy modes; `.torrent`
+export for stock v2 clients. Pantheon Local can install its catalog models over TensorSwarm.
+
+**Not yet:** tested across real home NATs and networks (gates pending), transport encryption, an external security
+review, released binaries. Wire formats may still change before the first release.
+
+**Roadmap:** hardening (long fuzzing, security review), optional encryption (Noise, hybrid X25519 + ML-KEM-768),
+magnet links, then a first tagged release.
+
+**Try it** (builds on macOS and Linux, arm64 or x86-64):
+
+    git clone --recursive https://github.com/dcherrera/tensorswarm && cd tensorswarm && make
+    build/tswarm seed some-file.bin --listen 6881                 # machine A
+    build/tswarm get <sha256> --size <bytes> -o out.bin --peer <A>:6881   # machine B (or let the DHT find A)
+
+More in the [user guide](docs/user-guide.md).
 
 ## Build
 
