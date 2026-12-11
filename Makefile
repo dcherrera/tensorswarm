@@ -38,13 +38,18 @@ LIB_SOURCES := src/hash/tsw_sha256.c src/hash/tsw_hex.c src/hash/tsw_merkle.c \
                src/transfer/tsw_seed_caps.c src/transfer/tsw_peer_pool.c src/wire/tsw_pex_message.c src/net/tsw_lsd_message.c \
                src/net/tsw_lsd.c src/wire/tsw_holepunch_message.c src/transfer/tsw_relay.c src/transfer/tsw_relay_link.c src/utp/tsw_utp_packet.c src/utp/tsw_utp_connection.c src/utp/tsw_utp.c \
                src/net/tsw_http_client.c src/nat/tsw_natpmp.c src/nat/tsw_gateway.c src/nat/tsw_upnp.c src/nat/tsw_port_mapper.c
+LIB_SOURCES += src/json/tsw_json_writer.c src/control/tsw_control_request.c src/control/tsw_control_auth.c
+
+# tswarmd (spec §14.1): the API, jobs, seeder and store (also built into fuzz_control), the server, main.
+DAEMON_SOURCES := src/daemon/tswarmd_jobs.c src/daemon/tswarmd_seeding.c src/daemon/tswarmd_store.c src/daemon/tswarmd_api.c
+DAEMON         := $(BUILD)/tswarmd
 LIB_OBJECTS := $(LIB_SOURCES:%.c=$(BUILD)/%.o)
 LIBRARY     := $(BUILD)/libtensorswarm.a
 CLI         := $(BUILD)/tswarm
 TESTS       := $(BUILD)/test_sha256 $(BUILD)/test_merkle $(BUILD)/test_bencode $(BUILD)/test_wire $(BUILD)/test_dht $(BUILD)/test_dht_network $(BUILD)/test_manifest $(BUILD)/test_link_json \
-               $(BUILD)/test_seed_policy $(BUILD)/test_discovery $(BUILD)/test_utp $(BUILD)/test_nat $(BUILD)/test_holepunch
+               $(BUILD)/test_seed_policy $(BUILD)/test_discovery $(BUILD)/test_utp $(BUILD)/test_nat $(BUILD)/test_holepunch $(BUILD)/test_control $(BUILD)/test_daemon
 
-all: $(LIBRARY) $(CLI)
+all: $(LIBRARY) $(CLI) $(DAEMON)
 
 $(BUILD)/%.o: %.c
 	@mkdir -p $(dir $@)
@@ -54,14 +59,21 @@ $(LIBRARY): $(LIB_OBJECTS)
 	ar rcs $@ $^
 
 $(CLI): $(BUILD)/src/cli/tswarm_main.o $(BUILD)/src/cli/tswarm_dht_commands.o $(BUILD)/src/cli/tswarm_manifest_commands.o \
-          $(BUILD)/src/cli/tswarm_model_commands.o $(BUILD)/src/cli/tswarm_seed_options.o $(LIBRARY) \
+          $(BUILD)/src/cli/tswarm_model_commands.o $(BUILD)/src/cli/tswarm_seed_options.o $(BUILD)/src/cli/tswarm_progress.o \
+          $(BUILD)/src/cli/tswarm_daemon_client.o $(LIBRARY) \
           $(BUILD)/src/ingot/tsw_ingot_decode.o $(INGOT_LIBRARY)
 	$(CC) $(CFLAGS) $^ -lm -o $@
+
+$(DAEMON): $(DAEMON_SOURCES:%.c=$(BUILD)/%.o) $(BUILD)/src/daemon/tswarmd_server.o $(BUILD)/src/daemon/tswarmd_main.o $(LIBRARY)
+	$(CC) $(CFLAGS) $^ -o $@
 
 # The Ingot glue includes foundry headers; only the CLI links it (with libingot).
 $(BUILD)/src/ingot/tsw_ingot_decode.o: override CFLAGS += -I$(FOUNDRY)
 
 $(BUILD)/test_%: $(BUILD)/test/host/test_%.o $(LIBRARY)
+	$(CC) $(CFLAGS) $^ -o $@
+
+$(BUILD)/test_daemon: $(BUILD)/test/host/test_daemon.o $(DAEMON_SOURCES:%.c=$(BUILD)/%.o) $(LIBRARY)
 	$(CC) $(CFLAGS) $^ -o $@
 
 $(BUILD)/test_libtorrent_roots: $(BUILD)/test/host/test_libtorrent_roots.o $(LIBRARY)
@@ -79,7 +91,7 @@ $(BUILD)/tsw_test_flood: $(BUILD)/test/host/tsw_test_flood.o
 $(BUILD)/tsw_test_fake_gateway: $(BUILD)/test/host/tsw_test_fake_gateway.o
 	$(CC) $(CFLAGS) $^ -o $@
 
-test: $(TESTS) $(CLI) $(INGOT_CLI) $(BUILD)/tsw_test_safetensors $(BUILD)/tsw_test_flip_proxy $(BUILD)/tsw_test_impersonate_proxy $(BUILD)/test_libtorrent_roots \
+test: $(TESTS) $(CLI) $(DAEMON) $(INGOT_CLI) $(BUILD)/tsw_test_safetensors $(BUILD)/tsw_test_flip_proxy $(BUILD)/tsw_test_impersonate_proxy $(BUILD)/test_libtorrent_roots \
       $(BUILD)/tsw_test_flood $(BUILD)/tsw_test_fake_gateway
 	@set -e; for t in $(TESTS); do $$t $(BUILD); done
 	@$(BUILD)/test_libtorrent_roots test/reference/libtorrent
@@ -94,6 +106,7 @@ test: $(TESTS) $(CLI) $(INGOT_CLI) $(BUILD)/tsw_test_safetensors $(BUILD)/tsw_te
 	@sh test/host/test_utp_local.sh $(CLI) $(BUILD)/test_utp_local
 	@sh test/host/test_portmap_local.sh $(CLI) $(BUILD)/tsw_test_fake_gateway $(BUILD)/test_portmap_local
 	@sh test/host/test_holepunch_local.sh $(CLI) $(BUILD)/test_holepunch_local
+	@sh test/host/test_daemon_local.sh $(CLI) $(DAEMON) $(BUILD)/tsw_test_flood $(BUILD)/test_daemon_local
 
 clean:
 	rm -rf $(BUILD)
@@ -106,7 +119,7 @@ FUZZ_FLAGS   := -std=c11 -g -O1 -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE -pt
                 -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
 FUZZ_TARGETS := $(BUILD)/fuzz_bencode $(BUILD)/fuzz_wire_message $(BUILD)/fuzz_dht $(BUILD)/fuzz_manifest \
                 $(BUILD)/fuzz_link $(BUILD)/fuzz_json $(BUILD)/fuzz_tsw_get $(BUILD)/fuzz_ingot $(BUILD)/fuzz_lsd $(BUILD)/fuzz_pex $(BUILD)/fuzz_utp \
-                $(BUILD)/fuzz_natpmp $(BUILD)/fuzz_upnp $(BUILD)/fuzz_holepunch
+                $(BUILD)/fuzz_natpmp $(BUILD)/fuzz_upnp $(BUILD)/fuzz_holepunch $(BUILD)/fuzz_control
 FUZZ_ITERATIONS ?= 200000
 
 $(BUILD)/fuzz_%: test/fuzz/fuzz_%.c test/fuzz/tsw_fuzz_driver.c $(LIB_SOURCES)
@@ -117,6 +130,11 @@ fuzz: $(FUZZ_TARGETS)
 	@set -e; for t in $(FUZZ_TARGETS); do $$t $(FUZZ_ITERATIONS); done
 
 .PHONY: fuzz
+
+# The control API with the daemon's routes, jobs and store (no server, no children).
+$(BUILD)/fuzz_control: test/fuzz/fuzz_control.c test/fuzz/tsw_fuzz_driver.c $(LIB_SOURCES) $(DAEMON_SOURCES)
+	@mkdir -p $(BUILD)
+	$(CC) $(FUZZ_FLAGS) $^ -o $@
 
 
 $(INGOT_OBJECTS): $(BUILD)/%.o: %.c

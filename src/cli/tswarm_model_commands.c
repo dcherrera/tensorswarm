@@ -20,6 +20,7 @@
 #include "../transfer/tsw_fetch.h"
 #include "../transfer/tsw_manifest_fetch.h"
 #include "../transfer/tsw_seeder.h"
+#include "tswarm_progress.h"
 #include "tswarm_seed_options.h"
 
 #include <errno.h>
@@ -97,27 +98,48 @@ static void raise_open_file_limit(void) {
     }
 }
 
+/* --file: a plain file served by its own record (no manifest). @return 0, or -1 (memory). */
+static int serve_plain_file(seed_state *state, const char *path) {
+    tsw_served_file *grown = realloc(state->files, (state->file_count + 1) * sizeof *grown);
+    if (!grown) return -1;
+    state->files = grown;
+    tsw_served_file *served = &state->files[state->file_count];
+    if (tsw_served_file_open(path, served) != 0) return 0;
+    if (served->record.size == 0 || already_served(state, served->record.sha256)) {
+        tsw_served_file_close(served);
+        return 0;
+    }
+    state->file_count++;
+    printf("serving %s\n", path);
+    return 0;
+}
+
+/* <dir> --manifest M... [--dir D --manifest M...]... [--file F]...: manifests' files under the dir named before them. */
 static int load_seed_manifests(int argc, char **argv, seed_state *state, tswarm_seed_options *seed, tswarm_dht_options *dht) {
+    const char *dir = argv[2];
     for (int i = 3; i < argc; i++) {
         int dht_option = tswarm_dht_parse_option(argc, argv, &i, dht);
         int seed_option = dht_option == 0 ? tswarm_seed_parse_option(argc, argv, &i, seed) : 0;
         if (dht_option < 0 || seed_option < 0) return -1;
         if (dht_option == 1 || seed_option == 1) continue;
         if (i + 1 >= argc) return -1;
-        if (strcmp(argv[i], "--manifest") == 0 && state->manifest_count < TSW_SEEDER_MAX_MANIFESTS) {
+        if (strcmp(argv[i], "--dir") == 0) dir = argv[++i];
+        else if (strcmp(argv[i], "--file") == 0) {
+            if (serve_plain_file(state, argv[++i]) != 0) return -2;
+        } else if (strcmp(argv[i], "--manifest") == 0 && state->manifest_count < TSW_SEEDER_MAX_MANIFESTS) {
             tsw_manifest manifest;
             uint8_t *bytes;
             size_t length;
             if (tswarm_manifest_load(argv[++i], &manifest, NULL, &bytes, &length) != 0) return -2;
             tsw_served_manifest_set(&state->manifests[state->manifest_count++], bytes, length);
-            int added = add_manifest_files(state, argv[2], &manifest);
+            int added = add_manifest_files(state, dir, &manifest);
             tsw_manifest_free(&manifest);
             if (added != 0) return -2;
         } else {
             return -1;
         }
     }
-    return state->manifest_count > 0 ? 0 : -1;
+    return state->manifest_count > 0 || state->file_count > 0 ? 0 : -1;
 }
 
 static void free_seed_state(seed_state *state) {
@@ -146,7 +168,8 @@ int tswarm_seed_model_command(int argc, char **argv) {
     tswarm_dht_options_init(&dht);
     raise_open_file_limit();
     int loaded = load_seed_manifests(argc, argv, &state, &seed, &dht);
-    if (loaded == -1) fprintf(stderr, "usage: tswarm seed <dir> --manifest M... [seeding options] [DHT options]\n");
+    if (loaded == -1) fprintf(stderr, "usage: tswarm seed <dir> --manifest M... [--dir D --manifest M...]... [--file F]... [seeding options]\n"
+                                     "                  [DHT options]\n");
     if (loaded != 0) {
         free_seed_state(&state);
         return loaded == -1 ? 2 : 1;
@@ -199,6 +222,9 @@ typedef struct {
     tswarm_seed_options seed;
     tswarm_dht_session *session;
     tsw_utp            *utp;                /* outgoing uTP while downloading; NULL: TCP only */
+    tswarm_progress     progress;           /* --progress lines */
+    int                 resolve_only;       /* print the manifest and its files, fetch nothing */
+    const char         *save_manifest;      /* write the manifest's canonical bytes here */
 } model_get;
 
 static int add_endpoint(model_get *get, const char *endpoint) {
@@ -215,6 +241,7 @@ static int parse_get_option(model_get *get, const char *option, const char *valu
     else if (strcmp(option, "--peer") == 0) return add_endpoint(get, value);
     else if (strcmp(option, "--web-base") == 0) get->web_base = value;
     else if (strcmp(option, "--ingot-web-base") == 0) get->ingot_web_base = value;
+    else if (strcmp(option, "--save-manifest") == 0) get->save_manifest = value;
     else if (strcmp(option, "--web-protocols") == 0) get->web_protocols = value;
     else if (strcmp(option, "--web-streams") == 0) {
         get->web_streams = atoi(value);
@@ -242,10 +269,15 @@ static int parse_get_options(int argc, char **argv, model_get *get) {
             else get->keep_ingot = 1;
             continue;
         }
+        if (strcmp(argv[i], "--progress") == 0 || strcmp(argv[i], "--resolve-only") == 0) {
+            if (argv[i][2] == 'p') get->progress.enabled = 1;
+            else get->resolve_only = 1;
+            continue;
+        }
         if (i + 1 >= argc || parse_get_option(get, argv[i], argv[i + 1]) != 0) return -1;
         i++;
     }
-    return get->output_dir && (get->have_link || get->manifest_file) ? 0 : -1;
+    return (get->output_dir || get->resolve_only) && (get->have_link || get->manifest_file) ? 0 : -1;
 }
 
 /* Manifest from the given file (checked against the link's id, if any) or from peers. @return 0, or -1. */
@@ -357,7 +389,8 @@ static int fetch_record(model_get *get, const tsw_file_record *record, int has_r
                                   .web_streams = get->web_streams, .download_rate = get->seed.caps.download_rate,
                                   .listen_port = get->dht.listen_port, .no_pex = !get->dht.pex_enabled,
                                   .utp = get->utp, .utp_only = get->dht.utp_only,
-                                  .verified_prefix = decoder ? tsw_ingot_decoder_feed : NULL, .verified_prefix_context = decoder };
+                                  .verified_prefix = decoder ? tsw_ingot_decoder_feed : NULL, .verified_prefix_context = decoder,
+                                  .progress = get->progress.enabled ? tswarm_progress_fetch : NULL, .progress_context = &get->progress };
     memcpy(request.sha256, record->sha256, 32);
     memcpy(request.root, record->pieces_root, 32);
     char bad_roots[4096];
@@ -427,6 +460,7 @@ static int place_file(model_get *get, const tsw_manifest *manifest, int root_fd,
         return -1;
     }
     int result = 0;
+    get->progress.file_size = file->record.size;
     if (file->record.size == 0) {
         int fd = openat(parent, name, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
         result = fd >= 0 ? close(fd) : -1;
@@ -442,6 +476,7 @@ static int place_file(model_get *get, const tsw_manifest *manifest, int root_fd,
         }
     }
     close(parent);
+    if (result == 0) tswarm_progress_file_done(&get->progress, file->record.size);
     return result;
 }
 
@@ -462,14 +497,34 @@ static int fetch_all_files(model_get *get, const tsw_manifest *manifest) {
     return failed ? -1 : 0;
 }
 
+/* --resolve-only: the files and their total (the licence is in the header above), and the manifest saved. */
+static int list_and_save_manifest(const model_get *get, const tsw_manifest *manifest) {
+    for (size_t i = 0; i < manifest->file_count; i++)
+        printf("file %s %llu\n", manifest->files[i].path, (unsigned long long)manifest->files[i].record.size);
+    printf("total %llu\n", (unsigned long long)get->progress.total);
+    if (!get->save_manifest) return 0;
+    tsw_byte_buffer bytes;
+    tsw_byte_buffer_init(&bytes);
+    char error[256];
+    int result = tsw_manifest_encode(manifest, &bytes, error, sizeof error) == 0 && !bytes.out_of_memory ? 0 : -1;
+    int fd = result == 0 ? open(get->save_manifest, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600) : -1;
+    if (fd < 0 || write(fd, bytes.bytes, bytes.length) != (ssize_t)bytes.length) result = -1;
+    if (fd >= 0 && close(fd) != 0) result = -1;
+    if (result != 0) fprintf(stderr, "tswarm: cannot save the manifest to %s\n", get->save_manifest);
+    tsw_byte_buffer_free(&bytes);
+    return result;
+}
+
 int tswarm_get_model_command(int argc, char **argv) {
     model_get *get = calloc(1, sizeof *get);
     if (!get) return 1;
+    get->progress.last_permille = -1;
     tswarm_dht_options_init(&get->dht);
     tswarm_seed_options_init(&get->seed);
     if (parse_get_options(argc, argv, get) != 0) {
         fprintf(stderr, "usage: tswarm get tswarm:m/<id> | --manifest-file M  -o DIR [--peer HOST:PORT]...\n"
-                        "                  [--no-hf-web] [--web-streams N] [seeding options] [DHT options]\n");
+                        "                  [--no-hf-web] [--web-streams N] [--progress] [--resolve-only [--save-manifest PATH]]\n"
+                        "                  [seeding options] [DHT options]\n");
         free(get);
         return 2;
     }
@@ -482,13 +537,14 @@ int tswarm_get_model_command(int argc, char **argv) {
     int result = obtain_manifest(get, &manifest, id, &length);
     if (result == 0) {
         tswarm_manifest_print_header(&manifest, id, length);
+        for (size_t i = 0; i < manifest.file_count; i++) get->progress.total += manifest.files[i].record.size;
         fflush(stdout);
-        result = fetch_all_files(get, &manifest);
+        result = get->resolve_only ? list_and_save_manifest(get, &manifest) : fetch_all_files(get, &manifest);
         tswarm_dht_session_close(get->session);
         get->session = NULL;
         tsw_utp_stop(get->utp);
         get->utp = NULL;
-        if (result == 0 && !get->seed.no_seed) result = seed_downloaded_model(&manifest, get->output_dir, &get->seed, &get->dht);
+        if (result == 0 && !get->seed.no_seed && !get->resolve_only) result = seed_downloaded_model(&manifest, get->output_dir, &get->seed, &get->dht);
         tsw_manifest_free(&manifest);
     }
     tswarm_dht_session_close(get->session);

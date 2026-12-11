@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # test_model_local.sh — whole models on one machine: `seed <dir> --manifest`, `get tswarm:m/` from a peer (manifest
 # by tsw_get, then every file), from web seeds, a corrupted manifest, symlinks and hostile paths in the output,
-# file links and magnet links; a model over uTP only.
+# file links and magnet links; a model over uTP only; --resolve-only, --progress, seed --dir / --file.
 # Usage: test/host/test_model_local.sh <tswarm> <tsw_test_flip_proxy> <work-dir>
 set -u
 TSWARM=$1
@@ -124,6 +124,43 @@ printf 'x' >> "$WORK/changed/config.json"
 "$TSWARM" seed "$WORK/changed" --manifest "$WORK/model.tswm" --listen $((BASE + 2)) --no-dht --no-lsd > "$WORK/changed_seed.log" 2>&1 & pids="$pids $!"
 sleep 2
 check "seed: a file that differs from the manifest is not served" has "$WORK/changed_seed.log" "differs config.json"
+
+TOTAL=$(cat "$MODEL/model.safetensors" "$MODEL/config.json" "$MODEL/LICENSE" "$MODEL/sub/tokenizer.json" | wc -c | tr -d ' ')
+"$TSWARM" get "tswarm:m/$ID" --peer "127.0.0.1:$SEED_PORT" --resolve-only --save-manifest "$WORK/resolved.tswm" --no-dht --no-lsd \
+    --no-seed --state-dir "$WORK/state" > "$WORK/resolve.log" 2>&1
+check "resolve-only: exit 0" [ $? -eq 0 ]
+check "resolve-only: licence shown" has "$WORK/resolve.log" "licence Apache-2.0 (file LICENSE)"
+check "resolve-only: files listed with sizes" has "$WORK/resolve.log" "file model.safetensors $SIZE"
+check "resolve-only: total" has "$WORK/resolve.log" "total $TOTAL"
+check "resolve-only: manifest saved byte-equal" cmp -s "$WORK/model.tswm" "$WORK/resolved.tswm"
+check "resolve-only: nothing fetched" lacks "$WORK/resolve.log" "verified"
+
+get_model progress "tswarm:m/$ID" --peer "127.0.0.1:$SEED_PORT" --progress
+check "progress: exit 0" [ $? -eq 0 ]
+check "progress: ends at the total" [ "$(grep '^progress ' "$WORK/progress.log" | tail -1)" = "progress $TOTAL $TOTAL" ]
+check "progress: lines during the download" [ "$(grep -c '^progress ' "$WORK/progress.log")" -ge 3 ]
+"$TSWARM" get "$SHA" --size "$SIZE" --peer "127.0.0.1:$SEED_PORT" --progress -o "$WORK/progress_file.out" --no-dht --no-lsd \
+    --no-seed --state-dir "$WORK/state" > "$WORK/progress_file.log" 2>&1
+check "progress (one file): ends at the size" [ "$(grep '^progress ' "$WORK/progress_file.log" | tail -1)" = "progress $SIZE $SIZE" ]
+
+MODEL2="$WORK/model2"
+mkdir -p "$MODEL2"
+head -c 50000 /dev/urandom > "$MODEL2/weights.safetensors"
+printf 'MIT\n' > "$MODEL2/LICENSE"
+"$TSWARM" manifest build "$MODEL2" --licence MIT --name test/model2 -o "$WORK/model2.tswm" > "$WORK/build2.log" 2>&1
+ID2=$(sed -n 's/^manifest //p' "$WORK/build2.log")
+head -c 70000 /dev/urandom > "$WORK/plain.bin"
+PLAIN_SHA=$(shasum -a 256 "$WORK/plain.bin" | cut -d' ' -f1)
+MULTI_PORT=$((BASE + 3))
+"$TSWARM" seed "$MODEL" --manifest "$WORK/model.tswm" --dir "$MODEL2" --manifest "$WORK/model2.tswm" --file "$WORK/plain.bin" \
+    --listen "$MULTI_PORT" --no-dht --no-lsd > "$WORK/multi_seed.log" 2>&1 & pids="$pids $!"
+sleep 2
+check "seed --dir --file: every file of both models and the plain file" has "$WORK/multi_seed.log" "seeding 7 files"
+get_model multi2 "tswarm:m/$ID2" --peer "127.0.0.1:$MULTI_PORT"
+check "seed --dir: second model fetched from the same port" cmp -s "$MODEL2/weights.safetensors" "$WORK/multi2/weights.safetensors"
+"$TSWARM" get "$PLAIN_SHA" --size 70000 --peer "127.0.0.1:$MULTI_PORT" -o "$WORK/plain.out" --no-dht --no-lsd --no-seed \
+    --state-dir "$WORK/state" > "$WORK/plain.log" 2>&1
+check "seed --file: plain file fetched by sha256" cmp -s "$WORK/plain.bin" "$WORK/plain.out"
 
 echo "test_model_local: $checks checks, $failures failures"
 [ "$failures" -eq 0 ]
