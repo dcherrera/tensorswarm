@@ -20,6 +20,7 @@ C11, no dependencies beyond libc and the curl command; the Ingot decoder comes f
 ## Use
 
     tswarm record <file>                       # sha256, size, BEP 52 pieces root, canonical v2 infohash
+    tswarm export-torrent <file> [-o T] [--web URL]...   # the canonical v2 .torrent for stock clients
     tswarm seed <file> --listen 6881           # serve a file to peers
     tswarm get <sha256> --size N -o PATH \
         [--root HEX] [--peer HOST:PORT]... [--web URL]... [--web-streams N] [--web-floor RATE] [--web-race]
