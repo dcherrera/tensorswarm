@@ -45,6 +45,8 @@ typedef struct {
     size_t               file_count;
     tsw_served_manifest  manifests[TSW_SEEDER_MAX_MANIFESTS];
     size_t               manifest_count;
+    const char          *cache_dir;        /* record cache, NULL: none */
+    char                 cache_buffer[4096];
 } seed_state;
 
 static int already_served(const seed_state *state, const uint8_t sha256[32]) {
@@ -64,7 +66,7 @@ static int serve_if_matching(seed_state *state, const char *path, const char *na
     if (!grown) return -1;
     state->files = grown;
     tsw_served_file *served = &state->files[state->file_count];
-    if (tsw_served_file_open(path, served) != 0) return 0;
+    if (tsw_served_file_open_cached(path, state->cache_dir, served) != 0) return 0;
     if (served->record.size != record->size || memcmp(served->record.sha256, record->sha256, 32) != 0 ||
         (has_root && memcmp(served->record.pieces_root, record->pieces_root, 32) != 0)) {
         printf("differs %s (sha256 or size is not the manifest's; not served)\n", name);
@@ -105,7 +107,7 @@ static int serve_plain_file(seed_state *state, const char *path) {
     if (!grown) return -1;
     state->files = grown;
     tsw_served_file *served = &state->files[state->file_count];
-    if (tsw_served_file_open(path, served) != 0) return 0;
+    if (tsw_served_file_open_cached(path, state->cache_dir, served) != 0) return 0;
     if (served->record.size == 0 || already_served(state, served->record.sha256)) {
         tsw_served_file_close(served);
         return 0;
@@ -118,6 +120,11 @@ static int serve_plain_file(seed_state *state, const char *path) {
 /* <dir> --manifest M... [--dir D --manifest M...]... [--file F]...: manifests' files under the dir named before them. */
 static int load_seed_manifests(int argc, char **argv, seed_state *state, tswarm_seed_options *seed, tswarm_dht_options *dht) {
     const char *dir = argv[2];
+    for (int i = 3; i < argc; i++) {   /* files are hashed as they are named: the cache's options first */
+        if (strcmp(argv[i], "--state-dir") == 0 && i + 1 < argc) dht->state_dir = argv[i + 1];
+        if (strcmp(argv[i], "--no-record-cache") == 0) seed->no_record_cache = 1;
+    }
+    state->cache_dir = tswarm_seed_record_cache(seed, dht, state->cache_buffer, sizeof state->cache_buffer);
     for (int i = 3; i < argc; i++) {
         int dht_option = tswarm_dht_parse_option(argc, argv, &i, dht);
         int seed_option = dht_option == 0 ? tswarm_seed_parse_option(argc, argv, &i, seed) : 0;
@@ -191,6 +198,7 @@ static int seed_downloaded_model(const tsw_manifest *manifest, const char *dir, 
     }
     seed_state state;
     memset(&state, 0, sizeof state);
+    state.cache_dir = tswarm_seed_record_cache(seed, dht, state.cache_buffer, sizeof state.cache_buffer);
     tsw_byte_buffer bytes;
     tsw_byte_buffer_init(&bytes);
     char error[256];

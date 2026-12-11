@@ -57,6 +57,9 @@ typedef struct {
 
 /** Opens the file, computes its record and piece layer (one read pass). @return 0, or -1 with a message on stderr. */
 int  tsw_served_file_open(const char *path, tsw_served_file *served);
+/** As tsw_served_file_open, with the record cache in cache_dir (NULL: none), so a restart
+ *  does not re-read files that did not change.. */
+int  tsw_served_file_open_cached(const char *path, const char *cache_dir, tsw_served_file *served);
 void tsw_served_file_close(tsw_served_file *served);
 
 /** Takes ownership of bytes (already parsed and validated by the caller) and fills id and key. */

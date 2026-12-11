@@ -160,8 +160,9 @@ static int run_seed_command(int argc, char **argv) {
         if (dht_option < 0 || seed_option < 0 || (dht_option == 0 && seed_option == 0)) return print_usage();
     }
     if (tswarm_seed_mode_refused(&seed)) return 1;
+    char cache[4096];
     tsw_served_file served;
-    if (tsw_served_file_open(path, &served) != 0) return 1;
+    if (tsw_served_file_open_cached(path, tswarm_seed_record_cache(&seed, &dht, cache, sizeof cache), &served) != 0) return 1;
     print_record(&served.record);
     tsw_seed_set set = { &served, 1, NULL, 0 };
     int result = tswarm_seed_serve(&seed, &dht, &set, seed.caps.ratio > 0);
@@ -216,8 +217,9 @@ static int seed_after_get(tswarm_seed_options *seed, tswarm_dht_options *dht, co
         fprintf(stderr, "tswarm: get seeds until a ratio; use --no-seed to skip seeding\n");
         return 2;
     }
+    char cache[4096];
     tsw_served_file served;
-    if (tsw_served_file_open(path, &served) != 0) return 1;
+    if (tsw_served_file_open_cached(path, tswarm_seed_record_cache(seed, dht, cache, sizeof cache), &served) != 0) return 1;
     tsw_seed_set set = { &served, 1, NULL, 0 };
     int result = tswarm_seed_serve(seed, dht, &set, 1);
     tsw_served_file_close(&served);

@@ -11,6 +11,7 @@
  */
 
 #include "tsw_seeder.h"
+#include "../record/tsw_record_cache.h"
 #include "../hash/tsw_merkle.h"
 #include "../manifest/tsw_manifest.h"
 #include "../net/tsw_tcp_socket.h"
@@ -80,20 +81,45 @@ struct tsw_seeder {
 };
 
 int tsw_served_file_open(const char *path, tsw_served_file *served) {
-    memset(served, 0, sizeof *served);
-    tsw_byte_buffer layer;
-    tsw_byte_buffer_init(&layer);
-    int result = tsw_file_record_compute(path, &served->record, &layer);
+    return tsw_served_file_open_cached(path, NULL, served);
+}
+
+/* Record and layer of the open file: from the cache when its entry still matches, else by reading the file (and the
+ * entry is refreshed when the file did not change meanwhile). @return 0, or -1 with a message. */
+static int served_file_record(const char *path, const char *cache_dir, tsw_served_file *served, tsw_byte_buffer *layer) {
+    struct stat before, after;
+    if (fstat(served->file_descriptor, &before) != 0) return -1;
+    if (cache_dir && tsw_record_cache_load(cache_dir, &before, &served->record, layer) == 0) return 0;
+    layer->length = 0;
+    int result = tsw_file_record_compute(path, &served->record, layer);
     if (result != 0) {
         fprintf(stderr, "tswarm: cannot hash %s (%s)\n", path, result == -2 ? "empty file" : result == -3 ? "out of memory" : "read error");
+        return -1;
+    }
+    if (cache_dir && fstat(served->file_descriptor, &after) == 0 && tsw_record_cache_same_state(&before, &after) &&
+        tsw_record_cache_store(cache_dir, &after, &served->record, layer->bytes, layer->length) != 0)
+        fprintf(stderr, "tswarm: cannot cache the record of %s in %s (it is hashed again next start)\n", path, cache_dir);
+    return 0;
+}
+
+int tsw_served_file_open_cached(const char *path, const char *cache_dir, tsw_served_file *served) {
+    memset(served, 0, sizeof *served);
+    served->file_descriptor = open(path, O_RDONLY);
+    if (served->file_descriptor < 0) {
+        fprintf(stderr, "tswarm: cannot open %s for serving\n", path);
+        return -1;
+    }
+    tsw_byte_buffer layer;
+    tsw_byte_buffer_init(&layer);
+    if (served_file_record(path, cache_dir, served, &layer) != 0) {
         tsw_byte_buffer_free(&layer);
+        tsw_served_file_close(served);
         return -1;
     }
     served->piece_layer = layer.bytes;
     served->piece_layer_count = layer.length / 32;
-    served->file_descriptor = open(path, O_RDONLY);
     uint8_t infohash[32];
-    if (served->file_descriptor < 0 || tsw_file_record_infohash_v2(&served->record, infohash) != 0) {
+    if (tsw_file_record_infohash_v2(&served->record, infohash) != 0) {
         fprintf(stderr, "tswarm: cannot open %s for serving\n", path);
         tsw_served_file_close(served);
         return -1;
