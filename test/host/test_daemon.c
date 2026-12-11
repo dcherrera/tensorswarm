@@ -16,6 +16,8 @@
 #include "../../src/daemon/tswarmd_jobs.h"
 #include "../../src/daemon/tswarmd_seeding.h"
 #include "../../src/daemon/tswarmd_store.h"
+#include "../../src/hash/tsw_hex.h"
+#include "../../src/record/tsw_record_cache.h"
 
 #include <fcntl.h>
 #include <signal.h>
@@ -217,7 +219,7 @@ static void test_api(const char *work) {
     setup(&daemon, jobs, &children, work);
     tsw_byte_buffer reply;
     tsw_byte_buffer_init(&reply);
-    TSW_CHECK(api(&daemon, "GET", "/api/status", NULL, &reply) == 200 && strstr((char *)reply.bytes, "\"version\":\"0.6\""));
+    TSW_CHECK(api(&daemon, "GET", "/api/status", NULL, &reply) == 200 && strstr((char *)reply.bytes, "\"version\":\"0.7\""));
     TSW_CHECK(api(&daemon, "POST", "/api/downloads", "{\"link\":\"" SHA_LINK "\"}", &reply) == 201);
     TSW_CHECK(strstr((char *)reply.bytes, "{\"id\":1,\"state\":\"queued\"") != NULL);
     TSW_CHECK(api(&daemon, "GET", "/api/downloads", NULL, &reply) == 200 && strstr((char *)reply.bytes, "\"total\":100"));
@@ -245,6 +247,65 @@ static void test_api(const char *work) {
 }
 
 /* Privacy modes (spec §12): leech / web never start the seeder; children are told the mode. */
+#define HELLO_SHA "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"   /* sha256("hello") */
+
+/* GET /api/downloads/<id>/magnets: root from the link, else the seeder's record cache (only when it names the
+ * download's sha256), magnet links as given; refused before the download is done. */
+static void test_magnets(const char *work) {
+    static tswarmd_job jobs[TSWARMD_MAX_JOBS];
+    tswarmd daemon;
+    fake_children children;
+    setup(&daemon, jobs, &children, work);
+    tsw_byte_buffer reply;
+    tsw_byte_buffer_init(&reply);
+    char error[256], expected[200], infohash_hex[65];
+    tsw_file_record record;
+    TSW_CHECK(tsw_hex_decode(HELLO_SHA, record.sha256, 32) == 0);
+    memcpy(record.pieces_root, record.sha256, 32);   /* ≤ 16 KiB: root = sha256 */
+    record.size = 5;
+    uint8_t infohash[32];
+    tsw_file_record_infohash_v2(&record, infohash);
+    tsw_hex_encode(infohash, 32, infohash_hex);
+
+    tswarmd_job *rooted = tswarmd_job_add(&daemon, "tswarm:f/" HELLO_SHA "?s=5&r=" HELLO_SHA, error, sizeof error);
+    TSW_CHECK(rooted && api(&daemon, "GET", "/api/downloads/1/magnets", NULL, &reply) == 409);   /* not done yet */
+    if (!rooted) return;
+    rooted->state = TSWARMD_DONE;
+    snprintf(expected, sizeof expected, "\"magnet:?xt=urn:btmh:1220%s&dn=%s&xl=5\"", infohash_hex, strrchr(rooted->output, '/') + 1);
+    TSW_CHECK(api(&daemon, "GET", "/api/downloads/1/magnets", NULL, &reply) == 200 && strstr((char *)reply.bytes, expected));
+    TSW_CHECK(strstr((char *)reply.bytes, "\"missing\":0") != NULL);
+
+    tswarmd_job *bare = tswarmd_job_add(&daemon, "tswarm:f/" HELLO_SHA "?s=5", error, sizeof error);   /* no root */
+    if (!bare) return;
+    bare->state = TSWARMD_DONE;
+    TSW_CHECK(api(&daemon, "GET", "/api/downloads/2/magnets", NULL, &reply) == 200 &&
+              strcmp((char *)reply.bytes, "{\"magnets\":[],\"missing\":1}") == 0);
+    char records[TSWARMD_MAX_PATH + 16];
+    struct stat status;
+    snprintf(records, sizeof records, "%s/records", daemon.state_dir);
+    mkdir(daemon.downloads_dir, 0700);
+    mkdir(records, 0700);
+    FILE *file = fopen(bare->output, "w");
+    TSW_CHECK(file && fputs("hello", file) >= 0 && fclose(file) == 0 && stat(bare->output, &status) == 0);
+    tsw_file_record other = record;
+    other.sha256[0] ^= 1;                                     /* a cached record of other bytes is not used */
+    TSW_CHECK(tsw_record_cache_store(records, &status, &other, NULL, 0) == 0);
+    TSW_CHECK(api(&daemon, "GET", "/api/downloads/2/magnets", NULL, &reply) == 200 && strstr((char *)reply.bytes, "\"missing\":1"));
+    TSW_CHECK(tsw_record_cache_store(records, &status, &record, NULL, 0) == 0);
+    TSW_CHECK(api(&daemon, "GET", "/api/downloads/2/magnets", NULL, &reply) == 200 && strstr((char *)reply.bytes, infohash_hex));
+
+    char magnet_link[200];
+    snprintf(magnet_link, sizeof magnet_link, "magnet:?xt=urn:btmh:1220%s&xl=5", infohash_hex);
+    tswarmd_job *magnet = tswarmd_job_add(&daemon, magnet_link, error, sizeof error);
+    if (!magnet) return;
+    magnet->state = TSWARMD_DONE;
+    TSW_CHECK(api(&daemon, "GET", "/api/downloads/3/magnets", NULL, &reply) == 200 && strstr((char *)reply.bytes, infohash_hex));
+    TSW_CHECK(api(&daemon, "GET", "/api/downloads/3/other", NULL, &reply) == 404);
+    TSW_CHECK(api(&daemon, "GET", "/api/downloads/77/magnets", NULL, &reply) == 404);
+    unlink(bare->output);
+    tsw_byte_buffer_free(&reply);
+}
+
 static void test_privacy_modes(const char *work) {
     static tswarmd_job jobs[TSWARMD_MAX_JOBS];
     tswarmd daemon;
@@ -334,6 +395,7 @@ int main(int argc, char **argv) {
     test_add_refusals(work);
     test_safe_name();
     test_api(work);
+    test_magnets(work);
     test_store(work);
     return TSW_TEST_REPORT("test_daemon");
 }

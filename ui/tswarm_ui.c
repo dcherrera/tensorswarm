@@ -23,7 +23,9 @@
 #define UI_MAX_NODES     2048
 #define UI_POLL_SECONDS  1.0
 
-enum { REQUEST_STATUS = 1, REQUEST_DOWNLOADS, REQUEST_SETTINGS, REQUEST_ADD, REQUEST_ACTION, REQUEST_SAVE };
+enum { REQUEST_STATUS = 1, REQUEST_DOWNLOADS, REQUEST_SETTINGS, REQUEST_ADD, REQUEST_ACTION, REQUEST_SAVE, REQUEST_MAGNETS };
+
+#define UI_MAX_CLIPBOARD (64 * 1024)
 
 typedef struct {
     unsigned id;
@@ -48,7 +50,7 @@ static struct {
     int         have_token;
     int         connected;           /* last status request answered */
     double      next_poll;
-    int         waiting[REQUEST_SAVE + 1];
+    int         waiting[REQUEST_MAGNETS + 1];
     ui_download downloads[UI_MAX_DOWNLOADS];
     int         download_count;
     int         seeding_running, seeding_files, seeding_port;
@@ -62,6 +64,8 @@ static struct {
     char        autotest_link[4096];
     unsigned    autotest_id;
     int         autotest_result;
+    int         autotest_copied;     /* magnet links the autotest copied (kept off the real clipboard) */
+    char        clipboard[UI_MAX_CLIPBOARD];
 } ui;
 
 static tsw_json_node ui_nodes[UI_MAX_NODES];
@@ -152,8 +156,33 @@ static void read_settings(const tsw_json_document *document) {
     ui.settings_loaded = 1;
 }
 
+/* Joins the reply's magnet links, one per line, and puts them on the clipboard (the autotest only counts them). */
+static void copy_magnets(const tsw_json_document *document) {
+    long list = tsw_json_object_find(document, 0, "magnets");
+    size_t used = 0, count = 0;
+    ui.clipboard[0] = '\0';
+    for (size_t i = 0; list >= 0 && i < document->nodes[list].child_count; i++) {
+        long item = tsw_json_child(document, (size_t)list, i);
+        int written = tsw_json_string_copy(document, item, ui.clipboard + used + (used ? 1 : 0),
+                                           sizeof ui.clipboard - used - (used ? 1 : 0));
+        if (written < 0) break;
+        if (used) ui.clipboard[used] = '\n';
+        used += (size_t)written + (used ? 1 : 0);
+        count++;
+    }
+    unsigned missing = (unsigned)read_number(document, 0, "missing");
+    if (count == 0) {
+        snprintf(ui.message, sizeof ui.message, "No magnet link yet: the file's root is not known until it is seeded");
+        return;
+    }
+    if (ui.autotest_link[0]) ui.autotest_copied = (int)count;
+    else eli_set_clipboard_text(ui.clipboard);
+    snprintf(ui.message, sizeof ui.message, "Copied %zu magnet link%s%s", count, count == 1 ? "" : "s",
+             missing ? " (some files have no root yet)" : "");
+}
+
 void tswarm_ui_on_response(int request_id, int status, const char *body, size_t length) {
-    if (request_id < 1 || request_id > REQUEST_SAVE) return;
+    if (request_id < 1 || request_id > REQUEST_MAGNETS) return;
     ui.waiting[request_id] = 0;
     if (request_id == REQUEST_STATUS) ui.connected = status == 200;
     tsw_json_document document = { ui_nodes, UI_MAX_NODES, 0 };
@@ -168,6 +197,7 @@ void tswarm_ui_on_response(int request_id, int status, const char *body, size_t 
     if (request_id == REQUEST_STATUS) read_status(&document);
     else if (request_id == REQUEST_DOWNLOADS) read_downloads(&document);
     else if (request_id == REQUEST_SETTINGS || request_id == REQUEST_SAVE) read_settings(&document);
+    else if (request_id == REQUEST_MAGNETS) copy_magnets(&document);
     else if (request_id == REQUEST_ADD) {
         ui.message[0] = '\0';
         ui.link[0] = '\0';
@@ -196,6 +226,12 @@ static void job_action(unsigned id, const char *action) {
     char path[96];
     snprintf(path, sizeof path, "/api/downloads/%u/%s", id, action);
     request(REQUEST_ACTION, "POST", path, "{}");
+}
+
+static void copy_magnet_links(unsigned id) {
+    char path[96];
+    snprintf(path, sizeof path, "/api/downloads/%u/magnets", id);
+    request(REQUEST_MAGNETS, "GET", path, NULL);
 }
 
 static void save_settings(int acknowledge_notice) {
@@ -233,7 +269,8 @@ static void run_autotest(void) {
         ui_download *download = &ui.downloads[i];
         if (download->id != ui.autotest_id) continue;
         if (strcmp(download->state, "awaiting-accept") == 0 && !ui.waiting[REQUEST_ACTION]) job_action(download->id, "accept");
-        if (strcmp(download->state, "done") == 0) ui.autotest_result = 1;
+        if (strcmp(download->state, "done") == 0 && !ui.autotest_copied && !ui.waiting[REQUEST_MAGNETS]) copy_magnet_links(download->id);
+        if (strcmp(download->state, "done") == 0 && ui.autotest_copied > 0) ui.autotest_result = 1;   /* done and its magnets copied */
         if (strcmp(download->state, "failed") == 0) ui.autotest_result = -1;
     }
 }
@@ -277,6 +314,8 @@ static void download_row(ui_download *download) {
         if (running || stopped) eli_same_line(0.0f, -1.0f);
         if (eli_button("Remove")) job_action(download->id, "remove");
         if (strcmp(download->state, "done") == 0) {
+            eli_same_line(0.0f, -1.0f);
+            if (eli_button(download->files > 1 ? "Copy magnet links" : "Copy magnet link")) copy_magnet_links(download->id);
             eli_same_line(0.0f, -1.0f);
             eli_text_disabled("verified, in %s", download->output);
         }

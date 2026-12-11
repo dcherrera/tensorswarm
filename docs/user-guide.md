@@ -58,8 +58,9 @@ Caps (all off unless set): `--max-upload-rate 2M`, `--max-download-rate`, `--mon
     tswarm daemon url               # open this link: the UI, with the access token
     tswarm get <link>               # without -o: handed to tswarmd
 
-Downloads go to `~/TensorSwarm/`. Settings (seeding, caps, DHT, LAN discovery, privacy mode) are in the UI or
-`POST /api/settings`. The token is in `~/.tensorswarm/token` (mode 0600); keep it private.
+Downloads go to `~/TensorSwarm/`. A finished download has a "Copy magnet link" button (every file's magnet for a
+model; also `GET /api/downloads/<id>/magnets`); a file whose root is not known yet gets one once the daemon has seeded
+it. Settings (seeding, caps, DHT, LAN discovery, privacy mode) are in the UI or `POST /api/settings`. The token is in `~/.tensorswarm/token` (mode 0600); keep it private.
 
 ## Stock BitTorrent clients
 

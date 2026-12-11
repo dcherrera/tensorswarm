@@ -120,10 +120,26 @@ check "seeding: the daemon serves the model's 4 files" has "$WORK/out" '"running
     > "$WORK/from_daemon.log" 2>&1
 check "seeding: a peer fetches the model from the daemon" cmp -s "$MODEL/model.safetensors" "$WORK/from_daemon/model.safetensors"
 
+# --- magnet links of a finished download (the UI's "Copy magnet link") ---------------------------------------------
+check "magnets: 200" [ "$(api "$URL/api/downloads/$MODEL_JOB/magnets")" = 200 ]
+cp "$WORK/out" "$WORK/magnets.json"
+"$TSWARM" magnet --manifest-file "$WORK/model.tswm" > "$WORK/magnets.expected"
+check "magnets: one per file" [ "$(grep -o 'magnet:?' "$WORK/magnets.json" | wc -l | tr -d ' ')" = 4 ]
+check "magnets: none missing" has "$WORK/magnets.json" '"missing":0'
+while read -r magnet; do check "magnets: same as tswarm magnet (${magnet##*dn=})" grep -qF "\"$magnet\"" "$WORK/magnets.json"; done < "$WORK/magnets.expected"
+check "magnets: unknown download 404" [ "$(api "$URL/api/downloads/999/magnets")" = 404 ]
+check "magnets: POST is not a route" [ "$(post "/api/downloads/$MODEL_JOB/magnets" '{}')" = 404 ]
+
 # --- the CLI hands a download to the daemon ----------------------------------------------------------------------
 "$TSWARM" get "tswarm:f/$SHA?s=$SIZE&p=127.0.0.1:$SEED_PORT" --state-dir "$WORK/state" > "$WORK/cli_get.log" 2>&1
 check "get without -o: through the daemon" has "$WORK/cli_get.log" "verified: in $WORK/dl/"
 check "get without -o: file byte-equal" cmp -s "$MODEL/model.safetensors" "$(sed -n 's/^verified: in //p' "$WORK/cli_get.log")"
+api "$URL/api/downloads" > /dev/null
+CLI_JOB=$(tr '}' '\n' < "$WORK/out" | grep '"model":false' | grep '"state":"done"' | sed -n 's/.*"id":\([0-9]*\),.*/\1/p' | head -n 1)
+INFOHASH=$("$TSWARM" record "$MODEL/model.safetensors" | sed -n 's/^infohash_v2 //p')
+waited=0   # a link without a root: the magnet comes from the record the daemon's seeder caches once it serves the file
+while ! (api "$URL/api/downloads/$CLI_JOB/magnets" > /dev/null; has "$WORK/out" "urn:btmh:1220$INFOHASH") && [ $waited -lt 150 ]; do sleep 0.1; waited=$((waited + 1)); done
+check "magnets: single file by the seeder's cached record" has "$WORK/out" "urn:btmh:1220$INFOHASH&dn=.*&xl=$SIZE"
 "$TSWARM" get "tswarm:f/$SHA?s=$SIZE" --state-dir "$WORK/nobody" > "$WORK/cli_none.log" 2>&1
 check "get without -o and no daemon: refused" has "$WORK/cli_none.log" "no tswarmd running"
 

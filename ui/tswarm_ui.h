@@ -3,8 +3,9 @@
 /**
  * @file tswarm_ui.h
  * @brief The TensorSwarm UI (spec §14.1), one C + elimgui program built twice: native (SDL3) and WASM (served by
- *        tswarmd). It only calls the control API; no logic lives in it. Screens: downloads (progress, state, actions),
- *        add by link, the licence shown before a model downloads, seeding, settings, and the first-use notice.
+ *        tswarmd). It only calls the control API; no logic lives in it. Screens: downloads (progress, state, actions,
+ *        copy magnet links), add by link, the licence shown before a model downloads, seeding, settings, and the
+ *        first-use notice.
  *        The platform supplies tswarm_ui_platform_request and feeds replies back through tswarm_ui_on_response.
  *
  * @status None
@@ -32,7 +33,7 @@ void tswarm_ui_on_response(int request_id, int status, const char *body, size_t 
 /** Gate tests: adds link through the Add path and accepts its licence through the Accept path. */
 void tswarm_ui_autotest(const char *link);
 
-/** @return 0 while the autotest download runs, 1 when it is done, -1 when it failed. */
+/** @return 0 while the autotest download runs, 1 when it is done and its magnet links were copied, -1 when it failed. */
 int tswarm_ui_autotest_result(void);
 
 #endif

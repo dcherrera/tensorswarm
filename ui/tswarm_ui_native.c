@@ -5,7 +5,8 @@
  * @brief `tswarm-ui`, the UI's native build (SDL3 + elimgui's SDL3 backend). Finds the running tswarmd by its state
  *        dir and calls the API over loopback with the token (requests are short and local, so they run inline).
  *        Usage: tswarm-ui [--state-dir DIR] [--autotest LINK] [--hidden]
- *        (--autotest adds LINK, accepts its licence, and exits 0 when the download is done, 1 when it failed.)
+ *        (--autotest adds LINK, accepts its licence, and exits 0 when the download is done and its magnet links
+ *        were copied (kept off the real clipboard), 1 when it failed.)
  *
  * @status None
  * @issues None
