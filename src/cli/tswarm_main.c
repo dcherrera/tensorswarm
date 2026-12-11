@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file tswarm_main.c
- * @brief The `tswarm` command line: `record`, `seed`, `get`, `dht`.
+ * @brief The `tswarm` command line: `record`, `seed`, `get`, `dht`, `manifest`, `daemon`.
  *
  * @status Phase 3: peers by address and through the Mainline DHT; manifests.
  * @issues None
@@ -14,9 +14,11 @@
 #include "../record/tsw_file_record.h"
 #include "../transfer/tsw_fetch.h"
 #include "../transfer/tsw_seeder.h"
+#include "tswarm_daemon_client.h"
 #include "tswarm_dht_commands.h"
 #include "tswarm_manifest_commands.h"
 #include "tswarm_model_commands.h"
+#include "tswarm_progress.h"
 #include "tswarm_seed_options.h"
 #include "../manifest/tsw_link.h"
 #include "../transfer/tsw_peer_source.h"
@@ -32,11 +34,15 @@ static int print_usage(void) {
     fprintf(stderr,
             "usage: tswarm record <file>\n"
             "       tswarm seed <file> [seeding options] [DHT options]\n"
-            "       tswarm get <sha256 | tswarm:f/... | magnet:?...> --size N -o PATH [--root HEX] [--peer HOST:PORT]... [--web URL]...\n"
+            "       tswarm get <sha256 | tswarm:f/... | magnet:?...> --size N -o PATH [--root HEX] [--peer HOST:PORT]... [--web URL]... [--progress]\n"
             "       tswarm get tswarm:m/<id> | --manifest-file M  -o DIR [--peer HOST:PORT]... [--no-hf-web]\n"
-            "       tswarm seed <dir> --manifest M... [seeding options]\n"
+            "       tswarm seed <dir> --manifest M... [--dir D --manifest M...]... [--file F]... [seeding options]\n"
             "                  [--web-streams N] [--web-protocols CURL_PROTO] [seeding options] [DHT options]\n"
+            "       (get: peers first; web seeds take what no peer has, help while peers deliver under\n"
+            "        --web-floor RATE, default 1M per second, and join the endgame; --web-race: no preference)\n"
             "       (get seeds what it downloaded until --seed-ratio, default 1.0; --no-seed exits at once)\n"
+            "       tswarm get <link> [--state-dir DIR]   (no -o: through the running tswarmd)\n"
+            "       tswarm daemon url | status | ls | add <link> | accept | pause | resume | remove <id>\n"
             "       tswarm dht lookup | node ...\n"
             "       tswarm manifest build | from-hf | show ...\n"
             "Discovery options: --no-dht  --dht-node HOST:PORT...  --no-public-bootstrap  --state-dir DIR  --no-lsd  --no-pex\n"
@@ -145,7 +151,7 @@ static int seed_after_get(tswarm_seed_options *seed, tswarm_dht_options *dht, co
 
 /* Parses get's options into request. @return 0, or -1 on a usage error. */
 static int parse_get_options(int argc, char **argv, tsw_fetch_request *request, const char **peers, const char **webs,
-                             tswarm_dht_options *dht, tswarm_seed_options *seed) {
+                             tswarm_dht_options *dht, tswarm_seed_options *seed, int *progress) {
     if (apply_first_argument(argv[2], request, peers, webs) != 0) return -1;
     for (int i = 3; i < argc; i++) {
         int dht_option = tswarm_dht_parse_option(argc, argv, &i, dht);
@@ -153,6 +159,11 @@ static int parse_get_options(int argc, char **argv, tsw_fetch_request *request, 
         if (dht_option < 0 || seed_option < 0) return -1;
         if (dht_option == 1 || seed_option == 1) continue;
         const char *option = argv[i];
+        if (strcmp(option, "--progress") == 0 || strcmp(option, "--web-race") == 0) {
+            if (option[2] == 'p') *progress = 1;
+            else request->web_race = 1;
+            continue;
+        }
         const char *value = i + 1 < argc ? argv[i + 1] : NULL;
         if (!value) return -1;
         i++;
@@ -167,6 +178,8 @@ static int parse_get_options(int argc, char **argv, tsw_fetch_request *request, 
         else if (strcmp(option, "--web-streams") == 0) {
             request->web_streams = atoi(value);
             if (request->web_streams < 1 || request->web_streams > TSW_FETCH_MAX_WEB_STREAMS) return -1;
+        } else if (strcmp(option, "--web-floor") == 0) {
+            if (tsw_seed_parse_size(value, &request->peer_floor_rate) != 0 || request->peer_floor_rate == 0) return -1;
         }
         else return -1;
     }
@@ -184,8 +197,14 @@ static int run_get_command(int argc, char **argv) {
     request.peer_endpoints = peers;
     request.web_urls = webs;
     tswarm_seed_options seed;
+    tswarm_progress progress = { .last_permille = -1 };
     tswarm_seed_options_init(&seed);
-    if (parse_get_options(argc, argv, &request, peers, webs, &dht, &seed) != 0) return print_usage();
+    if (parse_get_options(argc, argv, &request, peers, webs, &dht, &seed, &progress.enabled) != 0) return print_usage();
+    if (progress.enabled) {
+        progress.total = progress.file_size = request.size;
+        request.progress = tswarm_progress_fetch;
+        request.progress_context = &progress;
+    }
     request.download_rate = seed.caps.download_rate;
     dht.listen_port = seed.no_seed ? 0 : (uint16_t)seed.port;
     request.listen_port = dht.listen_port;
@@ -235,10 +254,13 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     if (argc == 3 && strcmp(argv[1], "record") == 0) return run_record_command(argv[2]);
     if (argc >= 3 && strcmp(argv[1], "seed") == 0)
-        return has_argument(argc, argv, "--manifest") ? tswarm_seed_model_command(argc, argv) : run_seed_command(argc, argv);
+        return has_argument(argc, argv, "--manifest") || has_argument(argc, argv, "--file") ? tswarm_seed_model_command(argc, argv) : run_seed_command(argc, argv);
+    if (argc >= 3 && strcmp(argv[1], "get") == 0 && !has_argument(argc, argv, "-o") && !has_argument(argc, argv, "--resolve-only"))
+        return tswarm_daemon_get_command(argc, argv);
     if (argc >= 3 && strcmp(argv[1], "get") == 0)
         return strncmp(argv[2], "tswarm:m/", 9) == 0 || has_argument(argc, argv, "--manifest-file") ? tswarm_get_model_command(argc, argv)
                                                                                          : run_get_command(argc, argv);
+    if (argc >= 2 && strcmp(argv[1], "daemon") == 0) return tswarm_daemon_command(argc, argv);
     if (argc >= 2 && strcmp(argv[1], "dht") == 0) return tswarm_dht_command(argc, argv);
     if (argc >= 2 && strcmp(argv[1], "manifest") == 0) return tswarm_manifest_command(argc, argv);
     return print_usage();

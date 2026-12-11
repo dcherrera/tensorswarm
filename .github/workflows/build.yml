@@ -1,6 +1,6 @@
 name: build
 
-# Build with zero warnings, host tests, and fuzz targets under ASan + UBSan on every pull request.
+# Build with zero warnings, host tests, the WASM UI gate, and fuzz targets under ASan + UBSan on every pull request.
 
 on:
   pull_request:
@@ -15,12 +15,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          submodules: true
+          submodules: recursive
       - name: Tools
-        run: sudo apt-get update && sudo apt-get install -y xxd
+        run: sudo apt-get update && sudo apt-get install -y xxd clang lld netcat-openbsd
       - name: Build (warnings are errors)
         run: make CFLAGS="-O2 -g -Werror"
       - name: Host tests
         run: make test
+      - name: WASM UI in a headless browser (Phase 6 gate; the native UI needs SDL3, not on this runner)
+        env:
+          TSWARM_BROWSER_FLAGS: --no-sandbox   # the runner's AppArmor blocks Chrome's user-namespace sandbox
+        run: make ui-web test-ui WASM_CC=clang
       - name: Fuzz (ASan + UBSan)
         run: make fuzz FUZZ_ITERATIONS=100000

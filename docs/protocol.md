@@ -167,6 +167,11 @@ downloader's SYN gets through. `--test-unreachable` (tests) emulates a port-rest
 
 Web seeds (HTTP Range) go through the same checks.
 
+Source order (client policy, not wire format): peers first. A web seed takes a piece only when no connected,
+unchoking peer has it, or while peers together deliver under a floor (default 1 MiB/s, judged over 10-second
+windows). Endgame: once every remaining piece is in flight, a second source may fetch a piece held by one source (a
+web stream never doubles another web stream); the first verified copy is written, the other dropped.
+
 ## 6. DHT
 
 TensorSwarm uses the existing Mainline DHT (BEP 5, IPv6 per BEP 32): ordinary 20-byte keys, ordinary `get_peers` /

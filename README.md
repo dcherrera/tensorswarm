@@ -5,12 +5,12 @@ publisher already posts (for example the LFS sha256 on Hugging Face), so every d
 publisher's own hash. Pieces are verified as they arrive with BitTorrent v2 (BEP 52) Merkle roots; peers are found
 through the existing BitTorrent Mainline DHT; publishers can host files over HTTP as web seeds.
 
-Status: early development (Phase 3: whole models by manifest, Ingot transfer form). Not ready for use.
+Status: early development (Phase 6: daemon and UI). Not ready for use.
 
 ## Build
 
     git clone --recursive https://github.com/dcherrera/tensorswarm   # or: git submodule update --init
-    make          # build/libtensorswarm.a and build/tswarm
+    make          # build/libtensorswarm.a, build/tswarm and build/tswarmd
     make test     # host tests (needs openssl, xxd, shasum and curl)
     make fuzz     # fuzz targets for every parser, under ASan + UBSan
 
@@ -22,7 +22,7 @@ C11, no dependencies beyond libc and the curl command; the Ingot decoder comes f
     tswarm record <file>                       # sha256, size, BEP 52 pieces root, canonical v2 infohash
     tswarm seed <file> --listen 6881           # serve a file to peers
     tswarm get <sha256> --size N -o PATH \
-        [--root HEX] [--peer HOST:PORT]... [--web URL]... [--web-streams N]
+        [--root HEX] [--peer HOST:PORT]... [--web URL]... [--web-streams N] [--web-floor RATE] [--web-race]
     tswarm dht lookup <sha256>                 # holders on the DHT, with lookup time and traffic
     tswarm manifest from-hf <org/name> [REV] [--local DIR] -o M   # manifest of a Hugging Face repo
     tswarm manifest build <dir> --licence SPDX -o M               # manifest of a local model directory
@@ -32,6 +32,8 @@ C11, no dependencies beyond libc and the curl command; the Ingot decoder comes f
     tswarm get --manifest-file M -o DIR                           # the same, with the manifest at hand
     tswarm manifest build <dir> --licence SPDX -o M --ingot       # X.ingot next to X becomes X's Ingot form
 
+Peers come first: a web seed takes only pieces no peer can serve, helps while peers together deliver under
+`--web-floor` (default 1M per second, judged over 10-second windows) and joins the endgame (`--web-race`: no preference).
 `get` looks the file up on the DHT and on the LAN (BEP 14), and `seed` announces it on both (DHT every 30 minutes,
 LAN every 5), unless `--no-dht` / `--no-lsd` is given; peers also pass each other on (PEX, BEP 11; `--no-pex`).
 Peers connect over TCP, and over uTP (BEP 29, on the same port) when TCP fails; `--no-utp` turns uTP off.
@@ -43,6 +45,24 @@ After a verified download, `get` seeds what it fetched until it has uploaded it 
 exits; `--no-seed` exits at once. Caps, for `get` and `seed`: `--max-upload-rate R`, `--max-download-rate R`,
 `--monthly-upload SIZE`, `--seed-hours A-B`, `--max-connections N` (40), `--max-connections-per-ip N` (4),
 `--upload-slots N` (4, plus one optimistic), `--max-seeded-files N` (256); sizes as `500K`, `2M`, `1G`.
+
+## Daemon
+
+    tswarmd [--downloads DIR] [--port 6880]   # owns downloads and seeding; control API on 127.0.0.1 only
+    tswarm daemon url                         # the UI link, with the access token
+    tswarm get <link>                         # no -o: hands the download to the running tswarmd and follows it
+    tswarm daemon ls | add <link> | accept | pause | resume | remove <id>
+
+UI: one C + elimgui program, built twice. `make ui-web` (clang with the wasm32 target) puts the WASM UI in
+`build/ui/`, which `tswarmd` serves at `http://127.0.0.1:6880/` (open the link from `tswarm daemon url`);
+`make ui-native` builds `build/tswarm-ui` (SDL3). Screens: downloads, add by link, the licence before a model
+downloads, seeding, settings, and a first-use notice. `make test-ui` runs both against a local daemon (the WASM UI
+in a headless Chrome, Chromium or Brave).
+
+`tswarmd` runs each download as a `tswarm get` child and serves every finished one from one `tswarm seed` child on
+the listen port, under the caps in its settings. A model's licence is shown before anything is fetched; the download
+starts when it is accepted. The API needs the token in `~/.tensorswarm/token` (mode 0600) and refuses requests
+whose `Host` is not the daemon (DNS rebinding), cross-site requests and non-JSON POSTs (CSRF).
 
 Every piece is checked against the file's Merkle root before it is written, and the whole file against the
 publisher's sha256 before it is moved into place.

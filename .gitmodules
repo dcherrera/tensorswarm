@@ -2,3 +2,6 @@
 	path = third_party/foundry
 	url = https://github.com/dcherrera/Foundry.git
 	shallow = true
+[submodule "third_party/elimgui"]
+	path = third_party/elimgui
+	url = https://github.com/dcherrera/elimgui.git
