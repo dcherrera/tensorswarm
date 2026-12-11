@@ -59,7 +59,7 @@ $(LIBRARY): $(LIB_OBJECTS)
 	ar rcs $@ $^
 
 $(CLI): $(BUILD)/src/cli/tswarm_main.o $(BUILD)/src/cli/tswarm_dht_commands.o $(BUILD)/src/cli/tswarm_manifest_commands.o \
-          $(BUILD)/src/cli/tswarm_model_commands.o $(BUILD)/src/cli/tswarm_seed_options.o $(BUILD)/src/cli/tswarm_progress.o \
+          $(BUILD)/src/cli/tswarm_model_commands.o $(BUILD)/src/cli/tswarm_seed_options.o $(BUILD)/src/cli/tswarm_privacy.o $(BUILD)/src/cli/tswarm_progress.o \
           $(BUILD)/src/cli/tswarm_daemon_client.o $(LIBRARY) \
           $(BUILD)/src/ingot/tsw_ingot_decode.o $(INGOT_LIBRARY)
 	$(CC) $(CFLAGS) $^ -lm -o $@
@@ -97,6 +97,7 @@ test: $(TESTS) $(CLI) $(DAEMON) $(INGOT_CLI) $(BUILD)/tsw_test_safetensors $(BUI
 	@$(BUILD)/test_libtorrent_roots test/reference/libtorrent
 	@sh test/host/test_merkle_reference.sh $(CLI) $(BUILD)/test_fixtures
 	@sh test/host/test_fetch_local.sh $(CLI) $(BUILD)/tsw_test_flip_proxy $(BUILD)/test_fetch $(BUILD)/tsw_test_impersonate_proxy
+	@sh test/host/test_privacy_local.sh $(CLI) $(BUILD)/test_privacy_local
 	@sh test/host/test_dht_local.sh $(CLI) $(BUILD)/test_dht_local
 	@sh test/host/test_manifest_cli.sh $(CLI) $(BUILD)/test_manifest_cli
 	@sh test/host/test_model_local.sh $(CLI) $(BUILD)/tsw_test_flip_proxy $(BUILD)/test_model_local

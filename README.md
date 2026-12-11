@@ -39,6 +39,9 @@ LAN every 5), unless `--no-dht` / `--no-lsd` is given; peers also pass each othe
 Peers connect over TCP, and over uTP (BEP 29, on the same port) when TCP fails; `--no-utp` turns uTP off.
 `--map-port` forwards the listen port on the home gateway (PCP, NAT-PMP or UPnP; off by default). A seeder behind a
 NAT keeps links to a few other holders that can introduce peers to it (BEP 55 holepunch; `--relay HOST:PORT`).
+Privacy modes (`--mode`): `seed` (default: look up, announce, serve within the caps), `leech` (look up only; never
+announce or seed), `web` (web seeds only: no DHT, LAN discovery, PEX, uTP or peers). The first `get` or `seed` prints
+a notice that peers can see your address and what you hold. tswarmd takes the same as the `mode` setting.
 state (`dht.dat`, `bad_roots`, `upload_month`) lives in `~/.tensorswarm/` (`--state-dir`).
 
 After a verified download, `get` seeds what it fetched until it has uploaded it once (`--seed-ratio 1.0`), then

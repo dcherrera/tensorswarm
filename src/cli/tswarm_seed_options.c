@@ -52,7 +52,8 @@ int tswarm_seed_parse_option(int argc, char **argv, int *index, tswarm_seed_opti
     }
     static const char *const with_value[] = { "--listen", "--seed-ratio", "--max-upload-rate", "--max-download-rate",
                                               "--monthly-upload", "--seed-hours", "--max-connections",
-                                              "--max-connections-per-ip", "--upload-slots", "--max-seeded-files" };
+                                              "--max-connections-per-ip", "--upload-slots", "--max-seeded-files",
+                                              "--mode" };
     int known = -1;
     for (int i = 0; i < (int)(sizeof with_value / sizeof with_value[0]); i++)
         if (strcmp(option, with_value[i]) == 0) known = i;
@@ -71,7 +72,8 @@ int tswarm_seed_parse_option(int argc, char **argv, int *index, tswarm_seed_opti
     case 6: result = parse_count(value, 1, TSW_CHOKER_MAX_PEERS, &caps->max_connections); break;
     case 7: result = parse_count(value, 1, TSW_CHOKER_MAX_PEERS, &caps->max_connections_per_ip); break;
     case 8: result = parse_count(value, 1, 64, &caps->upload_slots); break;
-    default: result = parse_count(value, 1, 1 << 20, &caps->max_files); break;
+    case 9: result = parse_count(value, 1, 1 << 20, &caps->max_files); break;
+    default: result = tswarm_mode_parse(value, &options->mode); break;
     }
     return result == 0 ? 1 : -1;
 }
@@ -154,7 +156,15 @@ static tsw_port_mapper *start_port_mapping(const tswarm_dht_options *dht, uint16
     return mapper;
 }
 
+int tswarm_seed_mode_refused(const tswarm_seed_options *options) {
+    if (options->mode == TSWARM_MODE_SEED) return 0;
+    fprintf(stderr, "tswarm: --mode %s never serves; seeding refused\n", tswarm_mode_name(options->mode));
+    return 1;
+}
+
 int tswarm_seed_serve(tswarm_seed_options *options, tswarm_dht_options *dht, const tsw_seed_set *set, int stop_when_ratio_met) {
+    if (tswarm_seed_mode_refused(options)) return 1;
+    tswarm_first_use_notice(dht, options->mode);
     int listen_fd = dht->test_unreachable ? -1 : tsw_tcp_listen((uint16_t)options->port);   /* unreachable: TCP refused */
     if (listen_fd < 0 && !dht->test_unreachable) {
         fprintf(stderr, "tswarm: cannot listen on port %ld\n", options->port);
