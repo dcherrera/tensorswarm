@@ -5,12 +5,12 @@ publisher already posts (for example the LFS sha256 on Hugging Face), so every d
 publisher's own hash. Pieces are verified as they arrive with BitTorrent v2 (BEP 52) Merkle roots; peers are found
 through the existing BitTorrent Mainline DHT; publishers can host files over HTTP as web seeds.
 
-Status: early development (Phase 3: whole models by manifest, Ingot transfer form). Not ready for use.
+Status: early development (Phase 6: daemon and UI). Not ready for use.
 
 ## Build
 
     git clone --recursive https://github.com/dcherrera/tensorswarm   # or: git submodule update --init
-    make          # build/libtensorswarm.a and build/tswarm
+    make          # build/libtensorswarm.a, build/tswarm and build/tswarmd
     make test     # host tests (needs openssl, xxd, shasum and curl)
     make fuzz     # fuzz targets for every parser, under ASan + UBSan
 
@@ -43,6 +43,18 @@ After a verified download, `get` seeds what it fetched until it has uploaded it 
 exits; `--no-seed` exits at once. Caps, for `get` and `seed`: `--max-upload-rate R`, `--max-download-rate R`,
 `--monthly-upload SIZE`, `--seed-hours A-B`, `--max-connections N` (40), `--max-connections-per-ip N` (4),
 `--upload-slots N` (4, plus one optimistic), `--max-seeded-files N` (256); sizes as `500K`, `2M`, `1G`.
+
+## Daemon
+
+    tswarmd [--downloads DIR] [--port 6880]   # owns downloads and seeding; control API on 127.0.0.1 only
+    tswarm daemon url                         # the UI link, with the access token
+    tswarm get <link>                         # no -o: hands the download to the running tswarmd and follows it
+    tswarm daemon ls | add <link> | accept | pause | resume | remove <id>
+
+`tswarmd` runs each download as a `tswarm get` child and serves every finished one from one `tswarm seed` child on
+the listen port, under the caps in its settings. A model's licence is shown before anything is fetched; the download
+starts when it is accepted. The API needs the token in `~/.tensorswarm/token` (mode 0600) and refuses requests
+whose `Host` is not the daemon (DNS rebinding), cross-site requests and non-JSON POSTs (CSRF).
 
 Every piece is checked against the file's Merkle root before it is written, and the whole file against the
 publisher's sha256 before it is moved into place.
