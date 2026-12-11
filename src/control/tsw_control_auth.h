@@ -19,7 +19,7 @@
 #include <stdint.h>
 #include <sys/socket.h>
 
-#include "tsw_http_request.h"
+#include "tsw_control_request.h"
 
 #define TSW_CONTROL_TOKEN_BYTES 32
 #define TSW_CONTROL_TOKEN_HEX   (2 * TSW_CONTROL_TOKEN_BYTES)
@@ -50,10 +50,10 @@ typedef enum {
 int tsw_control_peer_is_loopback(const struct sockaddr *address);
 
 /** Checks a request for a static UI file: peer and Host only. */
-tsw_control_verdict tsw_control_check_static(const tsw_control_policy *policy, const tsw_http_request *request, int peer_is_loopback);
+tsw_control_verdict tsw_control_check_static(const tsw_control_policy *policy, const tsw_control_request *request, int peer_is_loopback);
 
 /** Checks an API request: peer, Host, cross-site headers, token, and JSON for POST. */
-tsw_control_verdict tsw_control_check_api(const tsw_control_policy *policy, const tsw_http_request *request, int peer_is_loopback);
+tsw_control_verdict tsw_control_check_api(const tsw_control_policy *policy, const tsw_control_request *request, int peer_is_loopback);
 
 /** The HTTP status for a refusal (401, 403, 415). */
 int tsw_control_verdict_status(tsw_control_verdict verdict);

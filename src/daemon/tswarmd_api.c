@@ -86,12 +86,12 @@ static int get_downloads(tswarmd *daemon, tsw_json_writer *writer) {
 }
 
 /* Parses the request body as one JSON object. @return 0, or -1. */
-static int parse_body(const tsw_http_request *request, tsw_json_document *document) {
+static int parse_body(const tsw_control_request *request, tsw_json_document *document) {
     return tsw_json_parse(request->body, (size_t)request->content_length, document) == 0 &&
            document->nodes[0].type == TSW_JSON_OBJECT ? 0 : -1;
 }
 
-static int post_download(tswarmd *daemon, const tsw_http_request *request, tsw_json_document *document,
+static int post_download(tswarmd *daemon, const tsw_control_request *request, tsw_json_document *document,
                          tsw_byte_buffer *body, tsw_json_writer *writer) {
     char link[TSWARMD_MAX_LINK + 1], error[TSWARMD_MAX_TEXT];
     long node = tsw_json_object_find(document, 0, "link");
@@ -154,10 +154,10 @@ static int post_settings(tswarmd *daemon, tsw_json_document *document, tsw_byte_
     return 200;
 }
 
-static int route(tswarmd *daemon, const tsw_http_request *request, tsw_json_document *document, tsw_byte_buffer *body,
+static int route(tswarmd *daemon, const tsw_control_request *request, tsw_json_document *document, tsw_byte_buffer *body,
                  tsw_json_writer *writer) {
     const char *target = request->target;
-    if (request->method == TSW_HTTP_GET) {
+    if (request->method == TSW_CONTROL_GET) {
         if (strcmp(target, "/api/status") == 0) return get_status(daemon, writer);
         if (strcmp(target, "/api/downloads") == 0) return get_downloads(daemon, writer);
         if (strcmp(target, "/api/settings") == 0) {
@@ -166,14 +166,14 @@ static int route(tswarmd *daemon, const tsw_http_request *request, tsw_json_docu
         }
         return reply_error(body, 404, "no such route");
     }
-    if (request->method != TSW_HTTP_POST) return reply_error(body, 405, "method not allowed");
+    if (request->method != TSW_CONTROL_POST) return reply_error(body, 405, "method not allowed");
     if (parse_body(request, document) != 0) return reply_error(body, 400, "the body must be a JSON object");
     if (strcmp(target, "/api/downloads") == 0) return post_download(daemon, request, document, body, writer);
     if (strcmp(target, "/api/settings") == 0) return post_settings(daemon, document, body, writer);
     return post_job_action(daemon, target, body, writer);
 }
 
-int tswarmd_api_handle(tswarmd *daemon, const tsw_http_request *request, tsw_byte_buffer *body) {
+int tswarmd_api_handle(tswarmd *daemon, const tsw_control_request *request, tsw_byte_buffer *body) {
     tsw_json_node *nodes = malloc(API_MAX_NODES * sizeof *nodes);
     if (!nodes) return reply_error(body, 500, "out of memory");
     tsw_json_document document = { nodes, API_MAX_NODES, 0 };

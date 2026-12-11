@@ -20,11 +20,11 @@
 
 #include "tswarmd.h"
 #include "../buffer/tsw_byte_buffer.h"
-#include "../control/tsw_http_request.h"
+#include "../control/tsw_control_request.h"
 
 #define TSWARMD_API_VERSION "0.6"
 
 /** Routes one API request. @return the HTTP status; body holds the JSON reply. */
-int tswarmd_api_handle(tswarmd *daemon, const tsw_http_request *request, tsw_byte_buffer *body);
+int tswarmd_api_handle(tswarmd *daemon, const tsw_control_request *request, tsw_byte_buffer *body);
 
 #endif

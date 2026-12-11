@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
- * @file tsw_http_request.c
+ * @file tsw_control_request.c
  * @brief Implementation of the strict HTTP/1.1 request parser.
  *
  * @status None
@@ -9,7 +9,7 @@
  * @todo None
  */
 
-#include "tsw_http_request.h"
+#include "tsw_control_request.h"
 
 #include <string.h>
 #include <strings.h>
@@ -29,20 +29,20 @@ static long find_head_end(const uint8_t *bytes, size_t length) {
     return 0;
 }
 
-static int parse_request_line(const uint8_t *line, size_t length, tsw_http_request *request) {
+static int parse_request_line(const uint8_t *line, size_t length, tsw_control_request *request) {
     const uint8_t *space = memchr(line, ' ', length);
     if (!space) return 400;
     size_t method_length = (size_t)(space - line);
-    if (method_length == 3 && memcmp(line, "GET", 3) == 0) request->method = TSW_HTTP_GET;
-    else if (method_length == 4 && memcmp(line, "POST", 4) == 0) request->method = TSW_HTTP_POST;
-    else if (method_length == 7 && memcmp(line, "OPTIONS", 7) == 0) request->method = TSW_HTTP_OPTIONS;
+    if (method_length == 3 && memcmp(line, "GET", 3) == 0) request->method = TSW_CONTROL_GET;
+    else if (method_length == 4 && memcmp(line, "POST", 4) == 0) request->method = TSW_CONTROL_POST;
+    else if (method_length == 7 && memcmp(line, "OPTIONS", 7) == 0) request->method = TSW_CONTROL_OPTIONS;
     else return method_length > 0 && method_length <= 16 ? 405 : 400;
     const uint8_t *target = space + 1;
     const uint8_t *end = line + length;
     const uint8_t *second = memchr(target, ' ', (size_t)(end - target));
     if (!second || second == target || target[0] != '/') return 400;
     size_t target_length = (size_t)(second - target);
-    if (target_length > TSW_HTTP_REQUEST_MAX_TARGET) return 414;
+    if (target_length > TSW_CONTROL_REQUEST_MAX_TARGET) return 414;
     for (size_t i = 0; i < target_length; i++)
         if (target[i] <= 0x20 || target[i] >= 0x7f) return 400;
     memcpy(request->target, target, target_length);
@@ -54,14 +54,14 @@ static int parse_request_line(const uint8_t *line, size_t length, tsw_http_reque
 
 /* Copies a kept header's value; a second copy of the same header is refused. */
 static int keep_value(char *out, int *present, const uint8_t *value, size_t length) {
-    if (*present || length > TSW_HTTP_REQUEST_MAX_VALUE) return 400;
+    if (*present || length > TSW_CONTROL_REQUEST_MAX_VALUE) return 400;
     memcpy(out, value, length);
     out[length] = '\0';
     *present = 1;
     return 0;
 }
 
-static int parse_content_length(const uint8_t *value, size_t length, tsw_http_request *request, int *seen) {
+static int parse_content_length(const uint8_t *value, size_t length, tsw_control_request *request, int *seen) {
     if (*seen || length == 0 || length > 7) return 400;
     uint64_t number = 0;
     for (size_t i = 0; i < length; i++) {
@@ -70,10 +70,10 @@ static int parse_content_length(const uint8_t *value, size_t length, tsw_http_re
     }
     *seen = 1;
     request->content_length = number;
-    return number > TSW_HTTP_REQUEST_MAX_BODY ? 413 : 0;
+    return number > TSW_CONTROL_REQUEST_MAX_BODY ? 413 : 0;
 }
 
-static int parse_header(const uint8_t *line, size_t length, tsw_http_request *request, int *seen_length) {
+static int parse_header(const uint8_t *line, size_t length, tsw_control_request *request, int *seen_length) {
     const uint8_t *colon = memchr(line, ':', length);
     if (!colon || colon == line) return 400;
     size_t name_length = (size_t)(colon - line);
@@ -97,11 +97,11 @@ static int parse_header(const uint8_t *line, size_t length, tsw_http_request *re
     return 0;
 }
 
-int tsw_http_request_parse(const uint8_t *bytes, size_t length, tsw_http_request *request) {
+int tsw_control_request_parse(const uint8_t *bytes, size_t length, tsw_control_request *request) {
     memset(request, 0, sizeof *request);
-    long head_end = find_head_end(bytes, length < TSW_HTTP_REQUEST_MAX_HEAD ? length : TSW_HTTP_REQUEST_MAX_HEAD);
+    long head_end = find_head_end(bytes, length < TSW_CONTROL_REQUEST_MAX_HEAD ? length : TSW_CONTROL_REQUEST_MAX_HEAD);
     if (head_end < 0) return 400;
-    if (head_end == 0) return length >= TSW_HTTP_REQUEST_MAX_HEAD ? 431 : 0;
+    if (head_end == 0) return length >= TSW_CONTROL_REQUEST_MAX_HEAD ? 431 : 0;
     const uint8_t *line = bytes, *head_stop = bytes + head_end - 2;   /* the blank line's CRLF */
     int headers = 0, seen_length = 0, status = 0;
     for (int first = 1; line < head_stop; first = 0) {
@@ -109,7 +109,7 @@ int tsw_http_request_parse(const uint8_t *bytes, size_t length, tsw_http_request
         while (eol + 1 < head_stop + 2 && !(eol[0] == '\r' && eol[1] == '\n')) eol++;
         size_t line_length = (size_t)(eol - line);
         if (first) status = parse_request_line(line, line_length, request);
-        else if (++headers > TSW_HTTP_REQUEST_MAX_HEADERS) status = 431;
+        else if (++headers > TSW_CONTROL_REQUEST_MAX_HEADERS) status = 431;
         else if (line_length > 0 && (line[0] == ' ' || line[0] == '\t')) status = 400;   /* obsolete line folding */
         else status = parse_header(line, line_length, request, &seen_length);
         if (status != 0) return status;

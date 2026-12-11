@@ -2,7 +2,7 @@
 /* Copyright (C) 2026 David (Corey) Herrera */
 /**
  * @file tswarm_main.c
- * @brief The `tswarm` command line: `record`, `seed`, `get`, `dht`.
+ * @brief The `tswarm` command line: `record`, `seed`, `get`, `dht`, `manifest`, `daemon`.
  *
  * @status Phase 3: peers by address and through the Mainline DHT; manifests.
  * @issues None
@@ -14,6 +14,7 @@
 #include "../record/tsw_file_record.h"
 #include "../transfer/tsw_fetch.h"
 #include "../transfer/tsw_seeder.h"
+#include "tswarm_daemon_client.h"
 #include "tswarm_dht_commands.h"
 #include "tswarm_manifest_commands.h"
 #include "tswarm_model_commands.h"
@@ -38,6 +39,8 @@ static int print_usage(void) {
             "       tswarm seed <dir> --manifest M... [--dir D --manifest M...]... [--file F]... [seeding options]\n"
             "                  [--web-streams N] [--web-protocols CURL_PROTO] [seeding options] [DHT options]\n"
             "       (get seeds what it downloaded until --seed-ratio, default 1.0; --no-seed exits at once)\n"
+            "       tswarm get <link> [--state-dir DIR]   (no -o: through the running tswarmd)\n"
+            "       tswarm daemon url | status | ls | add <link> | accept | pause | resume | remove <id>\n"
             "       tswarm dht lookup | node ...\n"
             "       tswarm manifest build | from-hf | show ...\n"
             "Discovery options: --no-dht  --dht-node HOST:PORT...  --no-public-bootstrap  --state-dir DIR  --no-lsd  --no-pex\n"
@@ -247,9 +250,12 @@ int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "record") == 0) return run_record_command(argv[2]);
     if (argc >= 3 && strcmp(argv[1], "seed") == 0)
         return has_argument(argc, argv, "--manifest") || has_argument(argc, argv, "--file") ? tswarm_seed_model_command(argc, argv) : run_seed_command(argc, argv);
+    if (argc >= 3 && strcmp(argv[1], "get") == 0 && !has_argument(argc, argv, "-o") && !has_argument(argc, argv, "--resolve-only"))
+        return tswarm_daemon_get_command(argc, argv);
     if (argc >= 3 && strcmp(argv[1], "get") == 0)
         return strncmp(argv[2], "tswarm:m/", 9) == 0 || has_argument(argc, argv, "--manifest-file") ? tswarm_get_model_command(argc, argv)
                                                                                          : run_get_command(argc, argv);
+    if (argc >= 2 && strcmp(argv[1], "daemon") == 0) return tswarm_daemon_command(argc, argv);
     if (argc >= 2 && strcmp(argv[1], "dht") == 0) return tswarm_dht_command(argc, argv);
     if (argc >= 2 && strcmp(argv[1], "manifest") == 0) return tswarm_manifest_command(argc, argv);
     return print_usage();

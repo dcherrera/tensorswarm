@@ -112,14 +112,14 @@ static int origin_allowed(const tsw_control_policy *policy, const char *origin) 
     return strncmp(origin, "http://", 7) == 0 && host_allowed(policy, origin + 7);
 }
 
-tsw_control_verdict tsw_control_check_static(const tsw_control_policy *policy, const tsw_http_request *request, int peer_is_loopback) {
+tsw_control_verdict tsw_control_check_static(const tsw_control_policy *policy, const tsw_control_request *request, int peer_is_loopback) {
     if (!peer_is_loopback && !policy->lan_host) return TSW_CONTROL_BAD_PEER;
     if (!request->has_host || !host_allowed(policy, request->host)) return TSW_CONTROL_BAD_HOST;
     return TSW_CONTROL_ALLOWED;
 }
 
 /* Constant time over the expected length; the bearer prefix is not secret. */
-static int token_matches(const tsw_http_request *request, const char *token_hex) {
+static int token_matches(const tsw_control_request *request, const char *token_hex) {
     static const char prefix[] = "Bearer ";
     if (!request->has_authorization || strncmp(request->authorization, prefix, sizeof prefix - 1) != 0) return 0;
     const char *given = request->authorization + sizeof prefix - 1;
@@ -135,14 +135,14 @@ static int is_json(const char *content_type) {
     return strncasecmp(content_type, json, length) == 0 && (content_type[length] == '\0' || content_type[length] == ';');
 }
 
-tsw_control_verdict tsw_control_check_api(const tsw_control_policy *policy, const tsw_http_request *request, int peer_is_loopback) {
+tsw_control_verdict tsw_control_check_api(const tsw_control_policy *policy, const tsw_control_request *request, int peer_is_loopback) {
     tsw_control_verdict verdict = tsw_control_check_static(policy, request, peer_is_loopback);
     if (verdict != TSW_CONTROL_ALLOWED) return verdict;
     if (request->has_origin && !origin_allowed(policy, request->origin)) return TSW_CONTROL_CROSS_SITE;
     if (request->has_sec_fetch_site && strcmp(request->sec_fetch_site, "same-origin") != 0 &&
         strcmp(request->sec_fetch_site, "none") != 0) return TSW_CONTROL_CROSS_SITE;
     if (!token_matches(request, policy->token_hex)) return TSW_CONTROL_NO_TOKEN;
-    if (request->method == TSW_HTTP_POST && (!request->has_content_type || !is_json(request->content_type)))
+    if (request->method == TSW_CONTROL_POST && (!request->has_content_type || !is_json(request->content_type)))
         return TSW_CONTROL_NOT_JSON;
     return TSW_CONTROL_ALLOWED;
 }

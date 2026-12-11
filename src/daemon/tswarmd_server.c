@@ -29,7 +29,7 @@
 #include <unistd.h>
 
 #define TICK_MS          250
-#define CONNECTION_LIMIT (TSW_HTTP_REQUEST_MAX_HEAD + TSW_HTTP_REQUEST_MAX_BODY)
+#define CONNECTION_LIMIT (TSW_CONTROL_REQUEST_MAX_HEAD + TSW_CONTROL_REQUEST_MAX_BODY)
 #define POLL_CAPACITY    (2 + TSWARMD_SERVER_MAX_CONNECTIONS + TSWARMD_MAX_JOBS + 1)
 
 typedef struct {
@@ -85,7 +85,6 @@ static const char *reason_phrase(int status) {
     case 403: return "Forbidden";
     case 404: return "Not Found";
     case 405: return "Method Not Allowed";
-    case 408: return "Request Timeout";
     case 409: return "Conflict";
     case 413: return "Content Too Large";
     case 414: return "URI Too Long";
@@ -165,7 +164,7 @@ static void serve_static(const tswarmd *daemon, int fd, const char *target) {
     free(bytes);
 }
 
-static void handle_request(tswarmd_server *server, tswarmd *daemon, connection *client, const tsw_http_request *request) {
+static void handle_request(tswarmd_server *server, tswarmd *daemon, connection *client, const tsw_control_request *request) {
     int is_api = strncmp(request->target, "/api/", 5) == 0;
     tsw_control_verdict verdict = is_api ? tsw_control_check_api(&server->policy, request, client->loopback)
                                          : tsw_control_check_static(&server->policy, request, client->loopback);
@@ -176,7 +175,7 @@ static void handle_request(tswarmd_server *server, tswarmd *daemon, connection *
         return;
     }
     if (!is_api) {
-        if (request->method != TSW_HTTP_GET) respond_error(client->fd, 405, "method not allowed");
+        if (request->method != TSW_CONTROL_GET) respond_error(client->fd, 405, "method not allowed");
         else serve_static(daemon, client->fd, request->target);
         return;
     }
@@ -203,8 +202,8 @@ static void read_connection(tswarmd_server *server, tswarmd *daemon, connection 
         return;
     }
     client->length += (size_t)got;
-    tsw_http_request *request = malloc(sizeof *request);
-    int parsed = request ? tsw_http_request_parse(client->buffer, client->length, request) : 500;
+    tsw_control_request *request = malloc(sizeof *request);
+    int parsed = request ? tsw_control_request_parse(client->buffer, client->length, request) : 500;
     if (parsed == 0 && client->length >= CONNECTION_LIMIT) parsed = 413;
     if (parsed == 1) handle_request(server, daemon, client, request);
     else if (parsed != 0) respond_error(client->fd, parsed, "malformed request");
@@ -298,10 +297,7 @@ static void serve_round(tswarmd_server *server, tswarmd *daemon, connection *cli
     for (int i = 0; i < TSWARMD_SERVER_MAX_CONNECTIONS; i++) {
         connection *client = &clients[i];
         if (client->fd >= 0 && (fds[first_client + i].revents & (POLLIN | POLLHUP | POLLERR))) read_connection(server, daemon, client);
-        if (client->fd >= 0 && now >= client->deadline_ms) {    /* slow or silent client */
-            respond_error(client->fd, 408, "request timeout");
-            close_connection(client);
-        }
+        if (client->fd >= 0 && now >= client->deadline_ms) close_connection(client);   /* slow or silent: cut off */
     }
     for (int i = first_child; i < count; i++)
         if (fds[i].revents & (POLLIN | POLLHUP | POLLERR)) tswarmd_child_read(daemon, children[i]);
