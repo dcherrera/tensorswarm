@@ -5,7 +5,7 @@ publisher already posts (for example the LFS sha256 on Hugging Face), so every d
 publisher's own hash. Pieces are verified as they arrive with BitTorrent v2 (BEP 52) Merkle roots; peers are found
 through the existing BitTorrent Mainline DHT; publishers can host files over HTTP as web seeds.
 
-Status: early development (Phase 6: daemon and UI). Not ready for use.
+Status: early development (Phase 8: hardening). Not released. User guide: [docs/user-guide.md](docs/user-guide.md).
 
 ## Build
 
