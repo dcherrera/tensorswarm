@@ -14,24 +14,30 @@
 #define TSWARM_SEED_OPTIONS_H
 
 #include "tswarm_dht_commands.h"
+#include "tswarm_privacy.h"
 #include "../transfer/tsw_seeder.h"
 
 #define TSWARM_SEED_OPTIONS_USAGE \
     "Seeding options: --listen PORT  --no-seed (get: exit after the download)  --seed-ratio X (get default 1.0,\n" \
     "  seed default 0 = no limit)  --max-upload-rate R  --max-download-rate R  --monthly-upload SIZE  --seed-hours A-B\n" \
-    "  --max-connections N  --max-connections-per-ip N  --upload-slots N  --max-seeded-files N   (R, SIZE: 500K, 2M, 1G)\n"
+    "  --max-connections N  --max-connections-per-ip N  --upload-slots N  --max-seeded-files N   (R, SIZE: 500K, 2M, 1G)\n" \
+    TSWARM_PRIVACY_USAGE
 
 typedef struct {
     tsw_seed_caps caps;
     long          port;
     int           no_seed;
     int           ratio_given;
+    tswarm_mode   mode;          /* --mode (spec §12) */
 } tswarm_seed_options;
 
 void tswarm_seed_options_init(tswarm_seed_options *options);
 
 /** Consumes a seeding option at argv[*index]. @return 1 consumed, 0 not a seeding option, -1 bad value. */
 int tswarm_seed_parse_option(int argc, char **argv, int *index, tswarm_seed_options *options);
+
+/** Seeding under --mode leech or web: says so. @return 1 refused, 0 the mode serves. */
+int tswarm_seed_mode_refused(const tswarm_seed_options *options);
 
 /**
  * Listens on options->port, announces every file and manifest of set through the DHT (when enabled) and seeds under

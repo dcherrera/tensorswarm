@@ -39,6 +39,14 @@ sorted):
 form (first 20 bytes) is used in the handshake and the DHT. libtorrent produces this exact info dict for a file named
 `H` with a 4 MiB piece length.
 
+### 2.1 Export for stock clients
+
+`tswarm export-torrent` writes `{ "info": <canonical info dict>, "piece layers": { root: layer }, "url-list": [...] }`
+(BEP 52 v2-only; `piece layers` only for files over 4 MiB; `url-list` = BEP 19 web seeds, given with `--web`). No
+trackers or creation date, so the bytes depend only on the file and the web seeds. A stock v2 client finds TensorSwarm
+holders under `K_v2` and saves the file under the name `H`. Checked with libtorrent 2.1: it accepts the torrent,
+checks the file complete, and downloads it from `tswarm seed` (`test/reference/lt_check_export.sh`).
+
 ## 3. Lookup keys
 
 | Key | Value (20 bytes) | Who announces |

@@ -25,7 +25,7 @@ INGOT_LIBRARY  := $(BUILD)/libingot.a
 INGOT_CLI      := $(BUILD)/ingot
 
 LIB_SOURCES := src/hash/tsw_sha256.c src/hash/tsw_hex.c src/hash/tsw_merkle.c \
-               src/buffer/tsw_byte_buffer.c src/bencode/tsw_bencode.c src/record/tsw_file_record.c \
+               src/buffer/tsw_byte_buffer.c src/bencode/tsw_bencode.c src/record/tsw_file_record.c src/record/tsw_torrent_file.c \
                src/wire/tsw_wire_message.c src/wire/tsw_extended_handshake.c src/wire/tsw_peer_id.c \
                src/net/tsw_tcp_socket.c src/transfer/tsw_seeder.c src/transfer/tsw_peer_source.c \
                src/transfer/tsw_webseed_source.c src/transfer/tsw_fetch_resume.c src/transfer/tsw_fetch.c src/transfer/tsw_piece_picker.c src/transfer/tsw_root_blacklist.c \
@@ -75,7 +75,7 @@ $(CRYPTO_OBJECTS): $(BUILD)/%.o: %.c
 $(BUILD)/src/crypto/tsw_hybrid_signature.o $(BUILD)/test/host/test_publisher.o: override CFLAGS += $(MLDSA_FLAGS)
 
 $(CLI): $(BUILD)/src/cli/tswarm_main.o $(BUILD)/src/cli/tswarm_dht_commands.o $(BUILD)/src/cli/tswarm_manifest_commands.o \
-          $(BUILD)/src/cli/tswarm_model_commands.o $(BUILD)/src/cli/tswarm_seed_options.o $(BUILD)/src/cli/tswarm_progress.o \
+          $(BUILD)/src/cli/tswarm_model_commands.o $(BUILD)/src/cli/tswarm_seed_options.o $(BUILD)/src/cli/tswarm_privacy.o $(BUILD)/src/cli/tswarm_progress.o \
           $(BUILD)/src/cli/tswarm_daemon_client.o $(BUILD)/src/cli/tswarm_publisher_commands.o $(LIBRARY) \
           $(BUILD)/src/ingot/tsw_ingot_decode.o $(INGOT_LIBRARY)
 	$(CC) $(CFLAGS) $^ -lm -o $@
@@ -113,6 +113,7 @@ test: $(TESTS) $(CLI) $(DAEMON) $(INGOT_CLI) $(BUILD)/tsw_test_safetensors $(BUI
 	@$(BUILD)/test_libtorrent_roots test/reference/libtorrent
 	@sh test/host/test_merkle_reference.sh $(CLI) $(BUILD)/test_fixtures
 	@sh test/host/test_fetch_local.sh $(CLI) $(BUILD)/tsw_test_flip_proxy $(BUILD)/test_fetch $(BUILD)/tsw_test_impersonate_proxy
+	@sh test/host/test_privacy_local.sh $(CLI) $(BUILD)/test_privacy_local
 	@sh test/host/test_dht_local.sh $(CLI) $(BUILD)/test_dht_local
 	@sh test/host/test_manifest_cli.sh $(CLI) $(BUILD)/test_manifest_cli
 	@sh test/host/test_model_local.sh $(CLI) $(BUILD)/tsw_test_flip_proxy $(BUILD)/test_model_local

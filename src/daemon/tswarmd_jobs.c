@@ -163,6 +163,10 @@ static int add_common_arguments(const tswarmd *daemon, char **argv, int argc) {
     if (!settings->dht) argv[argc++] = "--no-dht";
     if (!settings->lsd) argv[argc++] = "--no-lsd";
     if (!settings->public_bootstrap) argv[argc++] = "--no-public-bootstrap";
+    if (settings->mode != TSWARMD_MODE_SEED) {
+        argv[argc++] = "--mode";
+        argv[argc++] = (char *)tswarmd_mode_name(settings->mode);
+    }
     return argc;
 }
 

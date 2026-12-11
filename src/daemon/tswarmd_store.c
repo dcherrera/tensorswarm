@@ -22,6 +22,12 @@
 
 #define STORE_MAX_NODES (TSWARMD_MAX_JOBS * 40 + 64)
 
+static const char *const mode_names[] = { "seed", "leech", "web" };
+
+const char *tswarmd_mode_name(int mode) {
+    return mode_names[mode >= TSWARMD_MODE_SEED && mode <= TSWARMD_MODE_WEB ? mode : TSWARMD_MODE_SEED];
+}
+
 void tswarmd_settings_default(tswarmd_settings *settings) {
     memset(settings, 0, sizeof *settings);
     settings->seeding = 1;
@@ -45,6 +51,7 @@ void tswarmd_settings_write(const tswarmd_settings *settings, tsw_json_writer *w
     tsw_json_key(writer, "public_bootstrap");    tsw_json_bool(writer, settings->public_bootstrap);
     tsw_json_key(writer, "max_active");          tsw_json_uint(writer, (uint64_t)settings->max_active);
     tsw_json_key(writer, "notice_acknowledged"); tsw_json_bool(writer, settings->notice_acknowledged);
+    tsw_json_key(writer, "mode");                tsw_json_string(writer, tswarmd_mode_name(settings->mode));
     tsw_json_end(writer);
 }
 
@@ -82,6 +89,13 @@ static int apply_setting(tswarmd_settings *settings, const tsw_json_document *do
         settings->max_active = (int)number;
         return 0;
     }
+    char text[8];
+    if (strcmp(key, "mode") == 0 && tsw_json_string_copy(document, value, text, sizeof text) >= 0)
+        for (int mode = TSWARMD_MODE_SEED; mode <= TSWARMD_MODE_WEB; mode++)
+            if (strcmp(text, mode_names[mode]) == 0) {
+                settings->mode = mode;
+                return 0;
+            }
     return -1;
 }
 

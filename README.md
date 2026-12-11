@@ -5,7 +5,7 @@ publisher already posts (for example the LFS sha256 on Hugging Face), so every d
 publisher's own hash. Pieces are verified as they arrive with BitTorrent v2 (BEP 52) Merkle roots; peers are found
 through the existing BitTorrent Mainline DHT; publishers can host files over HTTP as web seeds.
 
-Status: early development (Phase 6: daemon and UI). Not ready for use.
+Status: early development (Phase 8: hardening). Not released. User guide: [docs/user-guide.md](docs/user-guide.md).
 
 ## Build
 
@@ -20,6 +20,7 @@ C11, no dependencies beyond libc and the curl command; the Ingot decoder comes f
 ## Use
 
     tswarm record <file>                       # sha256, size, BEP 52 pieces root, canonical v2 infohash
+    tswarm export-torrent <file> [-o T] [--web URL]...   # the canonical v2 .torrent for stock clients
     tswarm seed <file> --listen 6881           # serve a file to peers
     tswarm get <sha256> --size N -o PATH \
         [--root HEX] [--peer HOST:PORT]... [--web URL]... [--web-streams N] [--web-floor RATE] [--web-race]
@@ -43,6 +44,9 @@ LAN every 5), unless `--no-dht` / `--no-lsd` is given; peers also pass each othe
 Peers connect over TCP, and over uTP (BEP 29, on the same port) when TCP fails; `--no-utp` turns uTP off.
 `--map-port` forwards the listen port on the home gateway (PCP, NAT-PMP or UPnP; off by default). A seeder behind a
 NAT keeps links to a few other holders that can introduce peers to it (BEP 55 holepunch; `--relay HOST:PORT`).
+Privacy modes (`--mode`): `seed` (default: look up, announce, serve within the caps), `leech` (look up only; never
+announce or seed), `web` (web seeds only: no DHT, LAN discovery, PEX, uTP or peers). The first `get` or `seed` prints
+a notice that peers can see your address and what you hold. tswarmd takes the same as the `mode` setting.
 state (`dht.dat`, `bad_roots`, `upload_month`) lives in `~/.tensorswarm/` (`--state-dir`).
 
 After a verified download, `get` seeds what it fetched until it has uploaded it once (`--seed-ratio 1.0`), then

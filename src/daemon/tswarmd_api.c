@@ -63,7 +63,7 @@ static int get_status(tswarmd *daemon, tsw_json_writer *writer) {
     tsw_json_key(writer, "downloads_dir"); tsw_json_string(writer, daemon->downloads_dir);
     tsw_json_key(writer, "seeding");
     tsw_json_begin_object(writer);
-    tsw_json_key(writer, "enabled"); tsw_json_bool(writer, daemon->settings.seeding);
+    tsw_json_key(writer, "enabled"); tsw_json_bool(writer, daemon->settings.seeding && daemon->settings.mode == TSWARMD_MODE_SEED);
     tsw_json_key(writer, "running"); tsw_json_bool(writer, daemon->seeding.child.pid > 0);
     tsw_json_key(writer, "files");   tsw_json_uint(writer, (uint64_t)daemon->seeding.files);
     tsw_json_key(writer, "port");    tsw_json_uint(writer, (uint64_t)daemon->seeding.port);

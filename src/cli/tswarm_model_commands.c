@@ -533,10 +533,21 @@ int tswarm_get_model_command(int argc, char **argv) {
     if (parse_get_options(argc, argv, get) != 0) {
         fprintf(stderr, "usage: tswarm get tswarm:m/<id> | --manifest-file M  -o DIR [--peer HOST:PORT]...\n"
                         "                  [--no-hf-web] [--web-streams N] [--web-race] [--web-floor RATE] [--progress] [--resolve-only [--save-manifest PATH]]\n"
-                        "                  [seeding options] [DHT options]\n");
+                        "                  [--mode seed|leech|web] [seeding options] [DHT options]\n");
         free(get);
         return 2;
     }
+    tswarm_mode_apply(get->seed.mode, &get->seed.no_seed, &get->dht);
+    if (get->seed.mode == TSWARM_MODE_WEB) {
+        if (get->endpoint_count > 0) fprintf(stderr, "tswarm: --mode web: %d peer(s) not contacted\n", get->endpoint_count);
+        get->endpoint_count = 0;
+        if (!get->manifest_file) {
+            fprintf(stderr, "tswarm: --mode web needs --manifest-file (a manifest by link comes from peers)\n");
+            free(get);
+            return 1;
+        }
+    }
+    tswarm_first_use_notice(&get->dht, get->seed.mode);
     get->dht.listen_port = get->seed.no_seed ? 0 : (uint16_t)get->seed.port;
     if (tswarm_discovery_enabled(&get->dht)) get->session = tswarm_dht_session_open(&get->dht);
     get->utp = tswarm_utp_open_client(&get->dht);

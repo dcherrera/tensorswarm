@@ -244,6 +244,43 @@ static void test_api(const char *work) {
     tsw_byte_buffer_free(&reply);
 }
 
+/* Privacy modes (spec §12): leech / web never start the seeder; children are told the mode. */
+static void test_privacy_modes(const char *work) {
+    static tswarmd_job jobs[TSWARMD_MAX_JOBS];
+    tswarmd daemon;
+    fake_children children;
+    setup(&daemon, jobs, &children, work);
+    tsw_byte_buffer reply;
+    tsw_byte_buffer_init(&reply);
+    TSW_CHECK(api(&daemon, "GET", "/api/settings", NULL, &reply) == 200 && strstr((char *)reply.bytes, "\"mode\":\"seed\""));
+    TSW_CHECK(api(&daemon, "POST", "/api/settings", "{\"mode\":\"tor\"}", &reply) == 400);
+    TSW_CHECK(api(&daemon, "POST", "/api/settings", "{\"mode\":2}", &reply) == 400);
+    TSW_CHECK(api(&daemon, "POST", "/api/settings", "{\"mode\":\"leech\"}", &reply) == 200);
+    TSW_CHECK(daemon.settings.mode == TSWARMD_MODE_LEECH);
+    TSW_CHECK(api(&daemon, "GET", "/api/status", NULL, &reply) == 200 && strstr((char *)reply.bytes, "\"enabled\":false"));
+    char error[256];
+    tswarmd_job *job = tswarmd_job_add(&daemon, SHA_LINK, error, sizeof error);
+    tswarmd_jobs_start_work(&daemon, 1000);
+    TSW_CHECK(children.count == 1 && strstr(children.argv[0], " --mode leech"));
+    finish(&daemon, &children, 0, 0);
+    TSW_CHECK(job->state == TSWARMD_DONE);
+    tswarmd_seeding_update(&daemon, 2000);
+    TSW_CHECK(children.count == 1 && daemon.seeding.child.pid == 0);   /* leech: never seeds */
+    TSW_CHECK(api(&daemon, "POST", "/api/settings", "{\"mode\":\"web\"}", &reply) == 200);
+    tswarmd_job_add(&daemon, MODEL_LINK, error, sizeof error);
+    tswarmd_jobs_start_work(&daemon, 3000);
+    TSW_CHECK(children.count == 2 && strstr(children.argv[1], " --mode web"));
+    tswarmd_seeding_update(&daemon, 4000);
+    TSW_CHECK(daemon.seeding.child.pid == 0);
+    finish(&daemon, &children, 1, 1);
+    TSW_CHECK(api(&daemon, "POST", "/api/settings", "{\"mode\":\"seed\"}", &reply) == 200);
+    daemon.seeding.dirty = 1;
+    tswarmd_seeding_update(&daemon, 5000);
+    TSW_CHECK(children.count == 3 && daemon.seeding.child.pid > 0 && !strstr(children.argv[2], "--mode"));
+    finish(&daemon, &children, 2, -1);
+    tsw_byte_buffer_free(&reply);
+}
+
 static void test_store(const char *work) {
     static tswarmd_job jobs[TSWARMD_MAX_JOBS];
     tswarmd daemon;
@@ -257,6 +294,7 @@ static void test_store(const char *work) {
     job->done = 50;
     daemon.settings.upload_rate = 123456;
     daemon.settings.notice_acknowledged = 1;
+    daemon.settings.mode = TSWARMD_MODE_WEB;
     tswarmd_store_save_jobs(&daemon);
     tswarmd_store_save_settings(&daemon);
     char path[TSWARMD_MAX_PATH + 32];
@@ -271,6 +309,7 @@ static void test_store(const char *work) {
     TSW_CHECK(loaded_jobs[0].id == 1 && loaded_jobs[0].state == TSWARMD_QUEUED && loaded_jobs[0].done == 50);
     TSW_CHECK(strcmp(loaded_jobs[0].name, "with \"quotes\" and \\") == 0 && strcmp(loaded_jobs[0].link, SHA_LINK) == 0);
     TSW_CHECK(loaded.settings.upload_rate == 123456 && loaded.settings.notice_acknowledged && loaded.next_id == 1);
+    TSW_CHECK(loaded.settings.mode == TSWARMD_MODE_WEB);
 
     FILE *file = fopen(path, "w");                             /* a corrupted file is refused, not half-loaded */
     fputs("{\"v\":1,\"jobs\":[{\"id\":1,\"state\":99}]", file);
@@ -291,6 +330,7 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     test_file_job(work);
     test_model_job(work);
+    test_privacy_modes(work);
     test_add_refusals(work);
     test_safe_name();
     test_api(work);
