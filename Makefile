@@ -54,7 +54,7 @@ $(LIBRARY): $(LIB_OBJECTS)
 	ar rcs $@ $^
 
 $(CLI): $(BUILD)/src/cli/tswarm_main.o $(BUILD)/src/cli/tswarm_dht_commands.o $(BUILD)/src/cli/tswarm_manifest_commands.o \
-          $(BUILD)/src/cli/tswarm_model_commands.o $(BUILD)/src/cli/tswarm_seed_options.o $(LIBRARY) \
+          $(BUILD)/src/cli/tswarm_model_commands.o $(BUILD)/src/cli/tswarm_seed_options.o $(BUILD)/src/cli/tswarm_progress.o $(LIBRARY) \
           $(BUILD)/src/ingot/tsw_ingot_decode.o $(INGOT_LIBRARY)
 	$(CC) $(CFLAGS) $^ -lm -o $@
 

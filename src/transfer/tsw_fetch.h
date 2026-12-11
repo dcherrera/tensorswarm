@@ -44,6 +44,9 @@ typedef struct {
     /* optional: every verified piece, in file order, as the final hash reads it (the Ingot decoder); non-zero stops */
     int        (*verified_prefix)(void *context, const uint8_t *bytes, size_t length);
     void        *verified_prefix_context;
+    /* optional: after each piece joins the verified prefix, the bytes verified so far (of size), from the hashing thread */
+    void       (*progress)(void *context, uint64_t verified_bytes, uint64_t size);
+    void        *progress_context;
 } tsw_fetch_request;
 
 typedef struct {

@@ -235,6 +235,11 @@ static int hash_pieces_in_order(fetch_job *job, tsw_sha256_context *sha) {
         job->hash_cursor++;
         pthread_cond_broadcast(&job->changed);
         pthread_mutex_unlock(&job->lock);
+        if (job->request->progress) {
+            uint64_t verified = job->hash_cursor * TSW_CANONICAL_PIECE_LENGTH;
+            job->request->progress(job->request->progress_context, verified < job->request->size ? verified : job->request->size,
+                                   job->request->size);
+        }
     }
     free(buffer);
     return 0;
