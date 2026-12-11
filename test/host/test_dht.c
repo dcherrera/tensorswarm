@@ -3,7 +3,8 @@
 /**
  * @file test_dht.c
  * @brief Unit tests of the DHT pieces: BEP 42 ids (the BEP's test vectors), KRPC encode/parse and malformed
- *        packets, routing table rules, lookup caps and end condition, announce store and tokens.
+ *        packets, routing table rules, lookup caps and end condition, announce store and tokens; the runner saves
+ *        `dht.dat` to its own copy of the path (the caller's buffer may be gone by then).
  *
  * @status None
  * @issues None
@@ -15,8 +16,13 @@
 #include "../../src/dht/tsw_dht_message.h"
 #include "../../src/dht/tsw_dht_peer_store.h"
 #include "../../src/dht/tsw_dht_routing_table.h"
+#include "../../src/dht/tsw_dht_runner.h"
+#include "../../src/dht/tsw_dht_state_file.h"
 
+#include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 static tsw_dht_address v4(uint8_t a, uint8_t b, uint8_t c, uint8_t d, uint16_t port) {
     tsw_dht_address address = { 4, { a, b, c, d }, port };
@@ -207,12 +213,51 @@ static void test_peer_store(void) {
     TSW_CHECK(tsw_dht_store_get(&store, key, 4, got, 64) == 0);                      /* expired */
 }
 
-int main(void) {
+/* The runner keeps its own copy of state_path: the caller's buffer is scribbled after start, and dht.dat must still
+ * land at the path given (a dangling pointer once wrote node caches to files named by stack garbage). */
+static void test_runner_state_path(const char *work) {
+    char dir[1024], path[1100], scribble_path[1100];
+    snprintf(dir, sizeof dir, "%s/test_dht_runner", work);
+    mkdir(dir, 0700);
+    uint16_t base = (uint16_t)(30000 + getpid() % 20000);
+    char seed_endpoint[64];
+    snprintf(seed_endpoint, sizeof seed_endpoint, "127.0.0.1:%u", base);
+    const char *bootstrap[1] = { seed_endpoint };
+    tsw_dht_runner_config seed_config = { .port = base, .families = TSW_DHT_FAMILY_V4 };
+    tsw_dht_runner *seed = tsw_dht_runner_start(&seed_config);
+    TSW_CHECK(seed != NULL);
+    if (!seed) return;
+
+    char caller_buffer[1100];
+    snprintf(path, sizeof path, "%s/dht.dat", dir);
+    snprintf(caller_buffer, sizeof caller_buffer, "%s", path);
+    unlink(path);
+    tsw_dht_runner_config config = { .port = (uint16_t)(base + 1), .families = TSW_DHT_FAMILY_V4, .state_path = caller_buffer,
+                                     .bootstrap_endpoints = bootstrap, .bootstrap_count = 1 };
+    tsw_dht_runner *runner = tsw_dht_runner_start(&config);
+    TSW_CHECK(runner != NULL);
+    if (runner) {
+        TSW_CHECK(tsw_dht_runner_wait_ready(runner, 1, 5000) >= 1);
+        memset(caller_buffer, 0, sizeof caller_buffer);
+        snprintf(caller_buffer, sizeof caller_buffer, "%s/scribbled", dir);
+        snprintf(scribble_path, sizeof scribble_path, "%s", caller_buffer);
+        tsw_dht_runner_stop(runner);
+        struct stat info;
+        TSW_CHECK(stat(path, &info) == 0 && info.st_size > 0);
+        TSW_CHECK(stat(scribble_path, &info) != 0);
+        tsw_dht_state state;
+        TSW_CHECK(tsw_dht_state_load(path, &state) == 0 && state.node_count >= 1);
+    }
+    tsw_dht_runner_stop(seed);
+}
+
+int main(int argc, char **argv) {
     test_bep42_vectors();
     test_message_round_trip();
     test_message_malformed();
     test_routing_table();
     test_lookup();
     test_peer_store();
+    test_runner_state_path(argc > 1 ? argv[1] : "build");
     return TSW_TEST_REPORT("test_dht");
 }
