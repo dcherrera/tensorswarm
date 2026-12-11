@@ -12,6 +12,7 @@
 #include "../hash/tsw_hex.h"
 #include "../net/tsw_tcp_socket.h"
 #include "../record/tsw_file_record.h"
+#include "../record/tsw_torrent_file.h"
 #include "../transfer/tsw_fetch.h"
 #include "../transfer/tsw_seeder.h"
 #include "tswarm_daemon_client.h"
@@ -23,16 +24,19 @@
 #include "../manifest/tsw_link.h"
 #include "../transfer/tsw_peer_source.h"
 
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define CLI_MAX_SOURCES         32
 
 static int print_usage(void) {
     fprintf(stderr,
             "usage: tswarm record <file>\n"
+            "       tswarm export-torrent <file> [-o OUT.torrent] [--web URL]...   (canonical v2 .torrent for stock clients)\n"
             "       tswarm seed <file> [seeding options] [DHT options]\n"
             "       tswarm get <sha256 | tswarm:f/... | magnet:?...> --size N -o PATH [--root HEX] [--peer HOST:PORT]... [--web URL]... [--progress]\n"
             "       tswarm get tswarm:m/<id> | --manifest-file M  -o DIR [--peer HOST:PORT]... [--no-hf-web]\n"
@@ -74,6 +78,71 @@ static int run_record_command(const char *path) {
     return 0;
 }
 
+/* Web seed URL for a .torrent: printable, no spaces, at most 2048 bytes. */
+static int web_seed_url_ok(const char *url) {
+    size_t length = strlen(url);
+    if (length == 0 || length > 2048) return 0;
+    for (size_t i = 0; i < length; i++)
+        if ((unsigned char)url[i] <= ' ' || (unsigned char)url[i] >= 0x7f) return 0;
+    return 1;
+}
+
+/* Writes bytes to path (created or replaced, never through a symlink). @return 0, or -1. */
+static int write_whole_file(const char *path, const uint8_t *bytes, size_t length) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+    if (fd < 0) return -1;
+    size_t done = 0;
+    while (done < length) {
+        ssize_t written = write(fd, bytes + done, length - done);
+        if (written <= 0) break;
+        done += (size_t)written;
+    }
+    return (close(fd) == 0 && done == length) ? 0 : -1;
+}
+
+/* tswarm export-torrent <file> [-o OUT] [--web URL]...: the canonical torrent for stock v2 clients (spec §14). */
+static int run_export_torrent_command(int argc, char **argv) {
+    const char *path = argv[2], *output_path = NULL, *webs[TSW_TORRENT_MAX_WEB_SEEDS];
+    int web_count = 0;
+    for (int i = 3; i < argc; i += 2) {
+        if (i + 1 >= argc) return print_usage();
+        if (strcmp(argv[i], "-o") == 0) output_path = argv[i + 1];
+        else if (strcmp(argv[i], "--web") == 0 && web_count < TSW_TORRENT_MAX_WEB_SEEDS && web_seed_url_ok(argv[i + 1]))
+            webs[web_count++] = argv[i + 1];
+        else return print_usage();
+    }
+    tsw_file_record record;
+    tsw_byte_buffer layer, torrent;
+    tsw_byte_buffer_init(&layer);
+    tsw_byte_buffer_init(&torrent);
+    int result = tsw_file_record_compute(path, &record, &layer);
+    if (result == -1) fprintf(stderr, "tswarm: cannot read %s\n", path);
+    if (result == -2) fprintf(stderr, "tswarm: %s is empty (empty files have no record)\n", path);
+    if (result == -3) fprintf(stderr, "tswarm: out of memory hashing %s\n", path);
+    if (result == 0 && tsw_torrent_file_encode(&record, layer.bytes, layer.length, webs, web_count, &torrent) != 0) {
+        fprintf(stderr, "tswarm: cannot encode the torrent\n");
+        result = -1;
+    }
+    char default_path[80];
+    if (result == 0 && !output_path) {
+        char sha_text[65];
+        tsw_hex_encode(record.sha256, 32, sha_text);
+        snprintf(default_path, sizeof default_path, "%s.torrent", sha_text);
+        output_path = default_path;
+    }
+    if (result == 0 && write_whole_file(output_path, torrent.bytes, torrent.length) != 0) {
+        fprintf(stderr, "tswarm: cannot write %s\n", output_path);
+        result = -1;
+    }
+    if (result == 0) {
+        print_record(&record);
+        printf("torrent %s (%zu bytes; stock clients save the file under its sha256)\n", output_path, torrent.length);
+    }
+    tsw_byte_buffer_free(&layer);
+    tsw_byte_buffer_free(&torrent);
+    return result == 0 ? 0 : 1;
+}
+
 static int run_seed_command(int argc, char **argv) {
     const char *path = argv[2];
     tswarm_dht_options dht;
@@ -85,6 +154,7 @@ static int run_seed_command(int argc, char **argv) {
         int seed_option = dht_option == 0 ? tswarm_seed_parse_option(argc, argv, &i, &seed) : 0;
         if (dht_option < 0 || seed_option < 0 || (dht_option == 0 && seed_option == 0)) return print_usage();
     }
+    if (tswarm_seed_mode_refused(&seed)) return 1;
     char cache[4096];
     tsw_served_file served;
     if (tsw_served_file_open_cached(path, tswarm_seed_record_cache(&seed, &dht, cache, sizeof cache), &served) != 0) return 1;
@@ -202,6 +272,16 @@ static int run_get_command(int argc, char **argv) {
     tswarm_progress progress = { .last_permille = -1 };
     tswarm_seed_options_init(&seed);
     if (parse_get_options(argc, argv, &request, peers, webs, &dht, &seed, &progress.enabled) != 0) return print_usage();
+    tswarm_mode_apply(seed.mode, &seed.no_seed, &dht);
+    if (seed.mode == TSWARM_MODE_WEB) {
+        if (request.peer_count > 0) fprintf(stderr, "tswarm: --mode web: %d peer(s) not contacted\n", request.peer_count);
+        request.peer_count = 0;
+        if (request.web_count == 0) {
+            fprintf(stderr, "tswarm: --mode web needs a web seed (--web URL)\n");
+            return 1;
+        }
+    }
+    tswarm_first_use_notice(&dht, seed.mode);
     if (progress.enabled) {
         progress.total = progress.file_size = request.size;
         request.progress = tswarm_progress_fetch;
@@ -255,6 +335,7 @@ static int has_argument(int argc, char **argv, const char *name) {
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     if (argc == 3 && strcmp(argv[1], "record") == 0) return run_record_command(argv[2]);
+    if (argc >= 3 && strcmp(argv[1], "export-torrent") == 0) return run_export_torrent_command(argc, argv);
     if (argc >= 3 && strcmp(argv[1], "seed") == 0)
         return has_argument(argc, argv, "--manifest") || has_argument(argc, argv, "--file") ? tswarm_seed_model_command(argc, argv) : run_seed_command(argc, argv);
     if (argc >= 3 && strcmp(argv[1], "get") == 0 && !has_argument(argc, argv, "-o") && !has_argument(argc, argv, "--resolve-only"))

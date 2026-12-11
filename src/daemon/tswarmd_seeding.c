@@ -86,7 +86,7 @@ static void start_seeder(tswarmd *daemon, int64_t now_ms) {
 
 void tswarmd_seeding_update(tswarmd *daemon, int64_t now_ms) {
     tswarmd_seeding *seeding = &daemon->seeding;
-    int wanted = daemon->settings.seeding && served_count(daemon) > 0;
+    int wanted = daemon->settings.seeding && daemon->settings.mode == TSWARMD_MODE_SEED && served_count(daemon) > 0;
     if (seeding->child.pid > 0) {
         if (seeding->dirty || !wanted) tswarmd_child_stop(&seeding->child);   /* restarted after it exits */
         return;

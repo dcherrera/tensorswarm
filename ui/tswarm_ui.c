@@ -39,7 +39,10 @@ typedef struct {
 typedef struct {
     bool seeding, dht, lsd, map_port, public_bootstrap;
     int  upload_kib, download_kib, monthly_gib, listen_port, max_active;
+    int  mode;                       /* 0 seed, 1 leech, 2 web (spec §12) */
 } ui_settings;
+
+static const char *const mode_names[] = { "seed", "leech", "web" };
 
 static struct {
     int         have_token;
@@ -141,6 +144,11 @@ static void read_settings(const tsw_json_document *document) {
     s->monthly_gib = (int)(read_number(document, 0, "monthly_upload") / (1024.0 * 1024 * 1024));
     s->listen_port = (int)read_number(document, 0, "listen_port");
     s->max_active = (int)read_number(document, 0, "max_active");
+    char mode[8] = "";
+    copy_text(document, 0, "mode", mode, sizeof mode);
+    s->mode = 0;
+    for (int i = 0; i < 3; i++)
+        if (strcmp(mode, mode_names[i]) == 0) s->mode = i;
     ui.settings_loaded = 1;
 }
 
@@ -196,13 +204,13 @@ static void save_settings(int acknowledge_notice) {
     if (acknowledge_notice) snprintf(body, sizeof body, "{\"notice_acknowledged\":true}");
     else snprintf(body, sizeof body,
                   "{\"seeding\":%s,\"dht\":%s,\"lsd\":%s,\"map_port\":%s,\"public_bootstrap\":%s,\"upload_rate\":%llu,"
-                  "\"download_rate\":%llu,\"monthly_upload\":%llu,\"listen_port\":%d,\"max_active\":%d}",
+                  "\"download_rate\":%llu,\"monthly_upload\":%llu,\"listen_port\":%d,\"max_active\":%d,\"mode\":\"%s\"}",
                   s->seeding ? "true" : "false", s->dht ? "true" : "false", s->lsd ? "true" : "false",
                   s->map_port ? "true" : "false", s->public_bootstrap ? "true" : "false",
                   (unsigned long long)(s->upload_kib > 0 ? s->upload_kib : 0) * 1024ull,
                   (unsigned long long)(s->download_kib > 0 ? s->download_kib : 0) * 1024ull,
                   (unsigned long long)(s->monthly_gib > 0 ? s->monthly_gib : 0) * 1024ull * 1024ull * 1024ull,
-                  s->listen_port, s->max_active);
+                  s->listen_port, s->max_active, mode_names[s->mode >= 0 && s->mode <= 2 ? s->mode : 0]);
     request(REQUEST_SAVE, "POST", "/api/settings", body);
 }
 
@@ -290,7 +298,7 @@ static void downloads_tab(void) {
 }
 
 static void seeding_tab(void) {
-    if (!ui.settings.seeding) eli_text("Seeding is off (Settings).");
+    if (!ui.settings.seeding || ui.settings.mode != 0) eli_text("Seeding is off (Settings).");
     else if (ui.seeding_running) eli_text("Seeding %d files on port %d.", ui.seeding_files, ui.seeding_port);
     else eli_text_disabled("Nothing to seed yet: finished downloads are shared here.");
     if (ui.seeding_error[0]) eli_text_colored(COLOR_ERROR, "%s", ui.seeding_error);
@@ -311,6 +319,10 @@ static void settings_tab(void) {
         eli_text_disabled("Loading...");
         return;
     }
+    eli_text("Privacy mode");
+    eli_radio_button_int("Seed (share what you download, within the caps)", &s->mode, 0);
+    eli_radio_button_int("Leech only (look up peers, never announce or seed)", &s->mode, 1);
+    eli_radio_button_int("Web only (no peers; web seeds only)", &s->mode, 2);
     eli_checkbox("Seed finished downloads", &s->seeding);
     eli_checkbox("DHT (find peers on the internet)", &s->dht);
     eli_checkbox("Public DHT bootstrap routers", &s->public_bootstrap);
@@ -332,7 +344,8 @@ static void first_use_notice(void) {
         eli_text("TensorSwarm shares what you download with other people.");
         eli_text("Peers see your IP address and which files you hold.");
         eli_text("Finished downloads are seeded by default, within the caps in Settings.");
-        eli_text("Seeding, the DHT and LAN discovery can be turned off in Settings.");
+        eli_text("Seeding, the DHT and LAN discovery can be turned off in Settings,");
+        eli_text("which also has leech-only and web-only modes.");
         eli_text("Every byte is checked against the publisher's hash before it is kept.");
         if (eli_button("I understand")) {
             ui.notice_acknowledged = 1;

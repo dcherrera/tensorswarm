@@ -23,6 +23,9 @@
 
 void tswarmd_settings_default(tswarmd_settings *settings);
 
+/** "seed", "leech" or "web" (TSWARMD_MODE_*). */
+const char *tswarmd_mode_name(int mode);
+
 /** Writes the settings object. */
 void tswarmd_settings_write(const tswarmd_settings *settings, tsw_json_writer *writer);
 
