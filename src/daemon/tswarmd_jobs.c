@@ -57,13 +57,17 @@ static int output_in_use(const tswarmd *daemon, const tswarmd_job *self, const c
     return 0;
 }
 
-/* <downloads>/<safe name>, or <safe name>-<id> when another job has it. */
-static void choose_output(tswarmd *daemon, tswarmd_job *job, const char *name) {
+/* <downloads>/<safe name>, or <safe name>-<id> when another job has it. @return 0, or -1 when the path is too long. */
+static int choose_output(tswarmd *daemon, tswarmd_job *job, const char *name) {
     char safe[128];
+    int length;
     if (tswarmd_safe_name(name, safe, sizeof safe) == 0) snprintf(safe, sizeof safe, "download-%u", job->id);
-    snprintf(job->output, sizeof job->output, "%s/%s", daemon->downloads_dir, safe);
-    if (output_in_use(daemon, job, job->output))
-        snprintf(job->output, sizeof job->output, "%s/%s-%u", daemon->downloads_dir, safe, job->id);
+    length = snprintf(job->output, sizeof job->output, "%s/%s", daemon->downloads_dir, safe);
+    if (length >= 0 && length < (int)sizeof job->output && output_in_use(daemon, job, job->output))
+        length = snprintf(job->output, sizeof job->output, "%s/%s-%u", daemon->downloads_dir, safe, job->id);
+    if (length >= 0 && length < (int)sizeof job->output) return 0;
+    job->output[0] = '\0';
+    return -1;
 }
 
 tswarmd_job *tswarmd_job_add(tswarmd *daemon, const char *link_text, char *error, size_t capacity) {
@@ -94,7 +98,10 @@ tswarmd_job *tswarmd_job_add(tswarmd *daemon, const char *link_text, char *error
         tsw_hex_encode(link->hash, 32, hex);
         hex[16] = '\0';
         snprintf(job->name, sizeof job->name, "%s", link->name[0] ? link->name : hex);
-        if (!job->is_model) choose_output(daemon, job, job->name);
+        if (!job->is_model && choose_output(daemon, job, job->name) != 0) {
+            job->state = TSWARMD_FAILED;
+            snprintf(job->error, sizeof job->error, "the downloads directory path is too long");
+        }
         tswarmd_store_save_jobs(daemon);
     }
     free(link);
@@ -173,7 +180,13 @@ static int start_child(tswarmd *daemon, tswarmd_child *child, char **argv) {
 }
 
 static void start_resolve(tswarmd *daemon, tswarmd_job *job) {
-    snprintf(job->manifest_path, sizeof job->manifest_path, "%s/jobs/%u.tswm", daemon->state_dir, job->id);
+    int length = snprintf(job->manifest_path, sizeof job->manifest_path, "%s/jobs/%u.tswm", daemon->state_dir, job->id);
+    if (length < 0 || length >= (int)sizeof job->manifest_path) {
+        job->state = TSWARMD_FAILED;
+        job->manifest_path[0] = '\0';
+        snprintf(job->error, sizeof job->error, "the state directory path is too long");
+        return;
+    }
     char jobs_dir[TSWARMD_MAX_PATH + 8];
     snprintf(jobs_dir, sizeof jobs_dir, "%s/jobs", daemon->state_dir);
     mkdir(jobs_dir, 0700);
@@ -192,7 +205,7 @@ static void start_resolve(tswarmd *daemon, tswarmd_job *job) {
     job->file_count = 0;
     if (start_child(daemon, &job->child, argv) != 0) {
         job->state = TSWARMD_FAILED;
-        snprintf(job->error, sizeof job->error, "cannot start %s", daemon->tswarm_path);
+        snprintf(job->error, sizeof job->error, "cannot start tswarm (tswarmd --tswarm PATH)");
     }
 }
 
@@ -223,7 +236,7 @@ static void start_download(tswarmd *daemon, tswarmd_job *job) {
     if (start_child(daemon, &job->child, argv) == 0) job->state = TSWARMD_DOWNLOADING;
     else {
         job->state = TSWARMD_FAILED;
-        snprintf(job->error, sizeof job->error, "cannot start %s", daemon->tswarm_path);
+        snprintf(job->error, sizeof job->error, "cannot start tswarm (tswarmd --tswarm PATH)");
     }
 }
 
@@ -322,8 +335,8 @@ static void finish_resolve(tswarmd *daemon, tswarmd_job *job, int succeeded) {
     if (succeeded && !job->licence[0]) snprintf(job->error, sizeof job->error, "the manifest names no licence; refused");
     if (succeeded && job->licence[0] && stat(job->manifest_path, &status) == 0) {
         job->state = TSWARMD_AWAITING_ACCEPT;
-        choose_output(daemon, job, job->name);
-        return;
+        if (choose_output(daemon, job, job->name) == 0) return;
+        snprintf(job->error, sizeof job->error, "the downloads directory path is too long");
     }
     job->state = TSWARMD_FAILED;
     if (!job->error[0]) snprintf(job->error, sizeof job->error, "the manifest could not be fetched");

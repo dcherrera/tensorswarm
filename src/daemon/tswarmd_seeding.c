@@ -79,7 +79,7 @@ static void start_seeder(tswarmd *daemon, int64_t now_ms) {
     if (child->pid <= 0) {
         child->pid = 0;
         child->output_fd = -1;
-        snprintf(daemon->seeding.error, sizeof daemon->seeding.error, "cannot start %s", daemon->tswarm_path);
+        snprintf(daemon->seeding.error, sizeof daemon->seeding.error, "cannot start tswarm (tswarmd --tswarm PATH)");
     }
     free(argv);
 }
