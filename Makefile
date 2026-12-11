@@ -43,11 +43,20 @@ LIB_SOURCES += src/json/tsw_json_writer.c src/control/tsw_control_request.c src/
 # tswarmd (spec §14.1): the API, jobs, seeder and store (also built into fuzz_control), the server, main.
 DAEMON_SOURCES := src/daemon/tswarmd_jobs.c src/daemon/tswarmd_seeding.c src/daemon/tswarmd_store.c src/daemon/tswarmd_api.c
 DAEMON         := $(BUILD)/tswarmd
+LIB_SOURCES += src/crypto/tsw_random.c src/crypto/tsw_hybrid_signature.c src/publisher/tsw_signature_object.c src/publisher/tsw_key_set.c \
+               src/publisher/tsw_release_record.c src/publisher/tsw_key_file.c src/publisher/tsw_release_store.c
+
+# Reviewed crypto, vendored and pinned (NOTICE, spec §18.1): Monocypher 4.0.3 (Ed25519) and mldsa-native v2.1.0
+# (ML-DSA-65, portable C only), built with their own flags like the foundry code.
+MLDSA          := third_party/mldsa-native/mldsa
+MLDSA_FLAGS    := -I$(MLDSA) -Isrc/crypto '-DMLD_CONFIG_FILE="tsw_mldsa_config.h"'
+CRYPTO_SOURCES := third_party/monocypher/monocypher.c third_party/monocypher/monocypher-ed25519.c $(MLDSA)/mldsa_native.c
+CRYPTO_OBJECTS := $(CRYPTO_SOURCES:%.c=$(BUILD)/%.o)
 LIB_OBJECTS := $(LIB_SOURCES:%.c=$(BUILD)/%.o)
 LIBRARY     := $(BUILD)/libtensorswarm.a
 CLI         := $(BUILD)/tswarm
 TESTS       := $(BUILD)/test_sha256 $(BUILD)/test_merkle $(BUILD)/test_bencode $(BUILD)/test_wire $(BUILD)/test_dht $(BUILD)/test_dht_network $(BUILD)/test_manifest $(BUILD)/test_link_json \
-               $(BUILD)/test_seed_policy $(BUILD)/test_piece_picker $(BUILD)/test_record_cache $(BUILD)/test_discovery $(BUILD)/test_utp $(BUILD)/test_nat $(BUILD)/test_holepunch $(BUILD)/test_control $(BUILD)/test_daemon
+               $(BUILD)/test_seed_policy $(BUILD)/test_piece_picker $(BUILD)/test_record_cache $(BUILD)/test_discovery $(BUILD)/test_utp $(BUILD)/test_nat $(BUILD)/test_holepunch $(BUILD)/test_control $(BUILD)/test_daemon $(BUILD)/test_publisher
 
 all: $(LIBRARY) $(CLI) $(DAEMON)
 
@@ -55,12 +64,19 @@ $(BUILD)/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(LIBRARY): $(LIB_OBJECTS)
+$(LIBRARY): $(LIB_OBJECTS) $(CRYPTO_OBJECTS)
 	ar rcs $@ $^
+
+$(CRYPTO_OBJECTS): $(BUILD)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) -std=c11 -O2 -g $(MLDSA_FLAGS) -MMD -MP -c $< -o $@
+
+# Files that include mldsa-native headers need its configuration.
+$(BUILD)/src/crypto/tsw_hybrid_signature.o $(BUILD)/test/host/test_publisher.o: override CFLAGS += $(MLDSA_FLAGS)
 
 $(CLI): $(BUILD)/src/cli/tswarm_main.o $(BUILD)/src/cli/tswarm_dht_commands.o $(BUILD)/src/cli/tswarm_manifest_commands.o \
           $(BUILD)/src/cli/tswarm_model_commands.o $(BUILD)/src/cli/tswarm_seed_options.o $(BUILD)/src/cli/tswarm_privacy.o $(BUILD)/src/cli/tswarm_progress.o \
-          $(BUILD)/src/cli/tswarm_daemon_client.o $(LIBRARY) \
+          $(BUILD)/src/cli/tswarm_daemon_client.o $(BUILD)/src/cli/tswarm_publisher_commands.o $(LIBRARY) \
           $(BUILD)/src/ingot/tsw_ingot_decode.o $(INGOT_LIBRARY)
 	$(CC) $(CFLAGS) $^ -lm -o $@
 
@@ -109,6 +125,7 @@ test: $(TESTS) $(CLI) $(DAEMON) $(INGOT_CLI) $(BUILD)/tsw_test_safetensors $(BUI
 	@sh test/host/test_portmap_local.sh $(CLI) $(BUILD)/tsw_test_fake_gateway $(BUILD)/test_portmap_local
 	@sh test/host/test_holepunch_local.sh $(CLI) $(BUILD)/test_holepunch_local
 	@sh test/host/test_daemon_local.sh $(CLI) $(DAEMON) $(BUILD)/tsw_test_flood $(BUILD)/test_daemon_local
+	@sh test/host/test_publisher_local.sh $(CLI) $(BUILD)/tsw_test_flip_proxy $(BUILD)/test_publisher_local
 
 clean:
 	rm -rf $(BUILD)
@@ -158,14 +175,15 @@ test-ui: all ui-web
 # The standalone driver; test/fuzz/long_fuzz.sh empties it and sets FUZZ_ENGINE=-fsanitize=fuzzer (libFuzzer).
 FUZZ_DRIVER  ?= test/fuzz/tsw_fuzz_driver.c
 FUZZ_ENGINE  ?=
-FUZZ_FLAGS   := -std=c11 -g -O1 -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE -pthread \
+FUZZ_FLAGS   := -std=c11 -g -O1 -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE -pthread $(MLDSA_FLAGS) \
                 -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer $(FUZZ_ENGINE)
 FUZZ_TARGETS := $(BUILD)/fuzz_bencode $(BUILD)/fuzz_wire_message $(BUILD)/fuzz_dht $(BUILD)/fuzz_manifest \
                 $(BUILD)/fuzz_link $(BUILD)/fuzz_json $(BUILD)/fuzz_tsw_get $(BUILD)/fuzz_ingot $(BUILD)/fuzz_lsd $(BUILD)/fuzz_pex $(BUILD)/fuzz_utp \
-                $(BUILD)/fuzz_natpmp $(BUILD)/fuzz_upnp $(BUILD)/fuzz_holepunch $(BUILD)/fuzz_control
+                $(BUILD)/fuzz_natpmp $(BUILD)/fuzz_upnp $(BUILD)/fuzz_holepunch $(BUILD)/fuzz_control \
+                $(BUILD)/fuzz_key_set $(BUILD)/fuzz_release $(BUILD)/fuzz_signature
 FUZZ_ITERATIONS ?= 200000
 
-$(BUILD)/fuzz_%: test/fuzz/fuzz_%.c $(FUZZ_DRIVER) $(LIB_SOURCES)
+$(BUILD)/fuzz_%: test/fuzz/fuzz_%.c $(FUZZ_DRIVER) $(LIB_SOURCES) $(CRYPTO_SOURCES)
 	@mkdir -p $(BUILD)
 	$(CC) $(FUZZ_FLAGS) $^ -o $@
 
@@ -175,7 +193,7 @@ fuzz: $(FUZZ_TARGETS)
 .PHONY: fuzz
 
 # The control API with the daemon's routes, jobs and store (no server, no children).
-$(BUILD)/fuzz_control: test/fuzz/fuzz_control.c $(FUZZ_DRIVER) $(LIB_SOURCES) $(DAEMON_SOURCES)
+$(BUILD)/fuzz_control: test/fuzz/fuzz_control.c $(FUZZ_DRIVER) $(LIB_SOURCES) $(CRYPTO_SOURCES) $(DAEMON_SOURCES)
 	@mkdir -p $(BUILD)
 	$(CC) $(FUZZ_FLAGS) $^ -o $@
 
@@ -202,3 +220,12 @@ $(BUILD)/fuzz_ingot: test/fuzz/fuzz_ingot.c test/fuzz/fuzz_ingot_seed.h $(FUZZ_D
 	      -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer $(FUZZ_ENGINE) \
 	      test/fuzz/fuzz_ingot.c $(FUZZ_DRIVER) src/ingot/tsw_ingot_decode.c src/hash/tsw_sha256.c \
 	      $(INGOT_SOURCES) -lm -o $@
+
+# Regenerates the committed seeds of the Phase 5 fuzz targets.
+$(BUILD)/tsw_fuzz_publisher_seeds: $(BUILD)/test/fuzz/tsw_fuzz_publisher_seeds.o $(LIBRARY)
+	$(CC) $(CFLAGS) $^ -o $@
+
+fuzz-publisher-seeds: $(BUILD)/tsw_fuzz_publisher_seeds
+	$(BUILD)/tsw_fuzz_publisher_seeds > test/fuzz/fuzz_publisher_seed.h
+
+.PHONY: fuzz-publisher-seeds

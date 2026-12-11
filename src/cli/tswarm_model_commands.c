@@ -12,6 +12,7 @@
 #include "tswarm_model_commands.h"
 #include "tswarm_dht_commands.h"
 #include "tswarm_manifest_commands.h"
+#include "tswarm_publisher_commands.h"
 #include "../hash/tsw_hex.h"
 #include "../ingot/tsw_ingot_decode.h"
 #include "../manifest/tsw_link.h"
@@ -157,7 +158,9 @@ static void free_seed_state(seed_state *state) {
 }
 
 static int serve_seed_state(seed_state *state, tswarm_seed_options *seed, tswarm_dht_options *dht, int stop_when_ratio_met) {
+    state->manifest_count = tswarm_publisher_add_releases(dht, state->manifests, state->manifest_count, TSW_SEEDER_MAX_MANIFESTS);
     for (size_t i = 0; i < state->manifest_count; i++) {
+        if (!state->manifests[i].listed) continue;
         char hex[65];
         tsw_hex_encode(state->manifests[i].id, 32, hex);
         printf("manifest %s\n", hex);

@@ -96,8 +96,11 @@ static tsw_dht_runner *announce_set(tswarm_dht_options *dht, const tsw_seed_set 
     tswarm_dht_announce_list *list = calloc(1, sizeof *list);
     if (!list) return NULL;
     for (size_t i = 0; i < set->manifest_count && list->count < TSWARM_DHT_MAX_ANNOUNCE; i++) {
+        int repeated = 0;   /* a key set and its release record share K_pub */
+        for (int k = 0; k < list->count && !repeated; k++) repeated = memcmp(list->keys[k], set->manifests[i].lookup_key, 20) == 0;
+        if (repeated) continue;
         memcpy(list->keys[list->count], set->manifests[i].lookup_key, 20);
-        snprintf(list->labels[list->count++], sizeof list->labels[0], "K_man");
+        snprintf(list->labels[list->count++], sizeof list->labels[0], "%s", set->manifests[i].listed ? "K_man" : "K_pub");
     }
     for (size_t i = 0; i < set->file_count; i++) tswarm_dht_add_file_keys(list, &set->files[i].record);
     tsw_dht_runner *runner = dht->enabled ? tswarm_dht_start_announcer(dht, list, port, announce_port) : NULL;

@@ -1,0 +1,5 @@
+mldsa-native v2.1.0 (https://github.com/pq-code-package/mldsa-native, tag v2.1.0, commit
+c9999d77599a9f0f0281ad745ad59a83f177b22c), unmodified, portable C only: mldsa/mldsa_native.{c,h},
+mldsa/mldsa_native_config.h, mldsa/src/*.{c,h,inc} and mldsa/src/fips202/*.{c,h}. The native backends
+(mldsa/src/native, mldsa/src/fips202/native, mldsa_native_asm.S) are not included. Licence:
+Apache-2.0 OR ISC OR MIT (LICENSE). Built as ML-DSA-65 with src/crypto/tsw_mldsa_config.h.

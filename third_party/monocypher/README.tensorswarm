@@ -1,0 +1,4 @@
+Monocypher 4.0.3 (https://github.com/LoupVaillant/Monocypher, tag 4.0.3, commit
+ab2b16dd619ad5f6979a4fbe69cfa324a6fcc35f), unmodified: src/monocypher.{c,h} and
+src/optional/monocypher-ed25519.{c,h}. Licence: BSD-2-Clause OR CC0-1.0 (LICENCE.md).
+Used for Ed25519 (RFC 8032) and crypto_wipe / crypto_verify32.
