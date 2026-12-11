@@ -11,6 +11,7 @@
 
 #include "tswarmd_api.h"
 #include "tswarmd_jobs.h"
+#include "tswarmd_magnets.h"
 #include "tswarmd_store.h"
 #include "../json/tsw_json.h"
 #include "../json/tsw_json_writer.h"
@@ -140,6 +141,16 @@ static int post_job_action(tswarmd *daemon, const char *target, tsw_byte_buffer 
     return 200;
 }
 
+static int get_magnets(tswarmd *daemon, const char *target, tsw_byte_buffer *body, tsw_json_writer *writer) {
+    uint32_t id;
+    const char *action, *reason = "";
+    if (parse_job_target(target, &id, &action) != 0 || strcmp(action, "magnets") != 0) return reply_error(body, 404, "no such route");
+    tswarmd_job *job = tswarmd_job_find(daemon, id);
+    if (!job || job->removed) return reply_error(body, 404, "no such download");
+    int status = tswarmd_magnets_write(daemon, job, writer, &reason);
+    return status == 200 ? 200 : reply_error(body, status, reason);
+}
+
 static int post_settings(tswarmd *daemon, tsw_json_document *document, tsw_byte_buffer *body, tsw_json_writer *writer) {
     char error[128];
     tswarmd_settings before = daemon->settings;
@@ -164,7 +175,7 @@ static int route(tswarmd *daemon, const tsw_control_request *request, tsw_json_d
             tswarmd_settings_write(&daemon->settings, writer);
             return 200;
         }
-        return reply_error(body, 404, "no such route");
+        return get_magnets(daemon, target, body, writer);
     }
     if (request->method != TSW_CONTROL_POST) return reply_error(body, 405, "method not allowed");
     if (parse_body(request, document) != 0) return reply_error(body, 400, "the body must be a JSON object");

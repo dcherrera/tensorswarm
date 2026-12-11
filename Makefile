@@ -41,7 +41,7 @@ LIB_SOURCES := src/hash/tsw_sha256.c src/hash/tsw_hex.c src/hash/tsw_merkle.c sr
 LIB_SOURCES += src/json/tsw_json_writer.c src/control/tsw_control_request.c src/control/tsw_control_auth.c src/control/tsw_control_client.c
 
 # tswarmd (spec §14.1): the API, jobs, seeder and store (also built into fuzz_control), the server, main.
-DAEMON_SOURCES := src/daemon/tswarmd_jobs.c src/daemon/tswarmd_seeding.c src/daemon/tswarmd_store.c src/daemon/tswarmd_api.c
+DAEMON_SOURCES := src/daemon/tswarmd_jobs.c src/daemon/tswarmd_seeding.c src/daemon/tswarmd_store.c src/daemon/tswarmd_api.c src/daemon/tswarmd_magnets.c
 DAEMON         := $(BUILD)/tswarmd
 LIB_SOURCES += src/crypto/tsw_random.c src/crypto/tsw_hybrid_signature.c src/publisher/tsw_signature_object.c src/publisher/tsw_key_set.c \
                src/publisher/tsw_release_record.c src/publisher/tsw_key_file.c src/publisher/tsw_release_store.c
