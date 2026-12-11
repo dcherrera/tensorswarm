@@ -29,3 +29,6 @@ Third-party code
 ----------------
 None yet. Submodules (foundry for the Ingot codec, elimgui for the UI) carry
 their own licenses; each third-party component added later is listed here.
+The WASM UI build also compiles code vendored inside the elimgui submodule:
+JACLibC (MIT, third_party/elimgui/vendor/jaclibc) and stb_truetype /
+stb_rect_pack (MIT or public domain, third_party/elimgui/vendor/stb).

@@ -11,54 +11,24 @@
 
 #include "tswarm_daemon_client.h"
 #include "../buffer/tsw_byte_buffer.h"
-#include "../control/tsw_control_auth.h"
+#include "../control/tsw_control_client.h"
 #include "../json/tsw_json.h"
 #include "../json/tsw_json_writer.h"
 #include "../net/tsw_clock.h"
-#include "../net/tsw_http_client.h"
 
-#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
-#define CLIENT_TIMEOUT_MS 5000
 #define CLIENT_MAX_NODES  4096
 #define FOLLOW_POLL_MS    500
 
-typedef struct {
-    uint16_t port;
-    char     token[TSW_CONTROL_TOKEN_HEX + 1];
-    char     state_dir[4096];
-} daemon_link;
+typedef tsw_control_client daemon_link;
 
-/* Reads tswarmd.port and the token. @return 0, or -1 when no daemon has run with this state dir. */
-static int find_daemon(const char *state_dir, daemon_link *daemon) {
-    const char *home = getenv("HOME");
-    if (state_dir) snprintf(daemon->state_dir, sizeof daemon->state_dir, "%s", state_dir);
-    else snprintf(daemon->state_dir, sizeof daemon->state_dir, "%s/.tensorswarm", home ? home : ".");
-    char path[4200], text[16] = { 0 };
-    snprintf(path, sizeof path, "%s/tswarmd.port", daemon->state_dir);
-    int fd = open(path, O_RDONLY | O_NOFOLLOW);
-    ssize_t got = fd >= 0 ? read(fd, text, sizeof text - 1) : -1;
-    if (fd >= 0) close(fd);
-    long port = got > 0 ? strtol(text, NULL, 10) : 0;
-    if (port <= 0 || port > 65535) return -1;
-    daemon->port = (uint16_t)port;
-    snprintf(path, sizeof path, "%s/token", daemon->state_dir);
-    return tsw_control_token_load_or_create(path, daemon->token);
-}
+static int find_daemon(const char *state_dir, daemon_link *daemon) { return tsw_control_client_find(state_dir, daemon); }
 
-/* One API call. @return the HTTP status (0 when the daemon is unreachable); response holds the body. */
 static int call(const daemon_link *daemon, const char *method, const char *path, const char *body, tsw_byte_buffer *response) {
-    char headers[256];
-    snprintf(headers, sizeof headers, "Authorization: Bearer %s\r\n%s", daemon->token,
-             body ? "Content-Type: application/json\r\n" : "");
-    int status = 0;
-    response->length = 0;
-    if (tsw_http_request("127.0.0.1", daemon->port, method, path, headers, body, CLIENT_TIMEOUT_MS, &status, response) != 0) return 0;
-    return status;
+    return tsw_control_client_call(daemon, method, path, body, response);
 }
 
 static int parse(const tsw_byte_buffer *bytes, tsw_json_document *document) {

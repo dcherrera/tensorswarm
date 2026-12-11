@@ -38,7 +38,7 @@ LIB_SOURCES := src/hash/tsw_sha256.c src/hash/tsw_hex.c src/hash/tsw_merkle.c \
                src/transfer/tsw_seed_caps.c src/transfer/tsw_peer_pool.c src/wire/tsw_pex_message.c src/net/tsw_lsd_message.c \
                src/net/tsw_lsd.c src/wire/tsw_holepunch_message.c src/transfer/tsw_relay.c src/transfer/tsw_relay_link.c src/utp/tsw_utp_packet.c src/utp/tsw_utp_connection.c src/utp/tsw_utp.c \
                src/net/tsw_http_client.c src/nat/tsw_natpmp.c src/nat/tsw_gateway.c src/nat/tsw_upnp.c src/nat/tsw_port_mapper.c
-LIB_SOURCES += src/json/tsw_json_writer.c src/control/tsw_control_request.c src/control/tsw_control_auth.c
+LIB_SOURCES += src/json/tsw_json_writer.c src/control/tsw_control_request.c src/control/tsw_control_auth.c src/control/tsw_control_client.c
 
 # tswarmd (spec §14.1): the API, jobs, seeder and store (also built into fuzz_control), the server, main.
 DAEMON_SOURCES := src/daemon/tswarmd_jobs.c src/daemon/tswarmd_seeding.c src/daemon/tswarmd_store.c src/daemon/tswarmd_api.c
@@ -112,6 +112,44 @@ clean:
 	rm -rf $(BUILD)
 
 .PHONY: all test clean
+
+# UI (spec §14.1): one C + elimgui program, built twice. Not part of `all` (the weak host needs neither toolchain).
+# ui-web: clang with the wasm32 target + wasm-ld (macOS: Homebrew llvm). ui-native: SDL3 (pkg-config sdl3).
+ELIMGUI      := third_party/elimgui
+WASM_CC      ?= $(firstword $(wildcard /opt/homebrew/opt/llvm/bin/clang /usr/local/opt/llvm/bin/clang) clang)
+UI_DIR       := $(BUILD)/ui
+UI_WEB_FILES := $(UI_DIR)/tswarm_ui.wasm $(UI_DIR)/index.html $(UI_DIR)/tswarm_ui.js $(UI_DIR)/elimgui.js
+UI_NATIVE    := $(BUILD)/tswarm-ui
+UI_OBJC      := $(if $(filter Darwin,$(shell uname -s)),-lobjc -framework QuartzCore -framework CoreGraphics)
+
+ui-web: $(UI_WEB_FILES)
+ui-native: $(UI_NATIVE)
+
+$(UI_DIR)/tswarm_ui.wasm: ui/tswarm_ui_web.c ui/tswarm_ui.c ui/tswarm_ui.h src/json/tsw_json.c src/json/tsw_json_writer.c \
+                          src/buffer/tsw_byte_buffer.c
+	@mkdir -p $(UI_DIR)
+	$(WASM_CC) --target=wasm32 -nostdlib -Os -std=c11 -I$(ELIMGUI)/vendor/jaclibc/include -I$(ELIMGUI)/include \
+	    -I$(ELIMGUI)/vendor -I$(ELIMGUI)/examples/demo -Wl,--no-entry -Wl,--export-dynamic \
+	    ui/tswarm_ui_web.c src/json/tsw_json.c src/json/tsw_json_writer.c src/buffer/tsw_byte_buffer.c -o $@
+
+$(UI_DIR)/%: ui/web/%
+	@mkdir -p $(UI_DIR)
+	cp $< $@
+
+$(UI_DIR)/elimgui.js: $(ELIMGUI)/web/elimgui.js
+	@mkdir -p $(UI_DIR)
+	cp $< $@
+
+$(UI_NATIVE): ui/tswarm_ui_native.c ui/tswarm_ui.c ui/tswarm_ui.h $(LIBRARY)
+	$(CC) -std=c11 -O2 -g -Wall -Wextra -DELI_SHARED_STATE -DELI_DRAW_IDX_32 -I$(ELIMGUI)/include -I$(ELIMGUI)/vendor \
+	    -I$(ELIMGUI)/backends $(shell pkg-config --cflags sdl3) ui/tswarm_ui_native.c ui/tswarm_ui.c $(LIBRARY) \
+	    $(shell pkg-config --libs sdl3) $(UI_OBJC) -lm -o $@
+
+# The Phase 6 gate: WASM UI in a headless browser, native UI (when built), against a local tswarmd.
+test-ui: all ui-web
+	@sh test/host/test_ui_local.sh $(CLI) $(DAEMON) $(UI_DIR) $(if $(wildcard $(UI_NATIVE)),$(UI_NATIVE),-) $(BUILD)/test_ui_local
+
+.PHONY: ui-web ui-native test-ui
 -include $(shell find $(BUILD) -name '*.d' 2>/dev/null)
 
 # Fuzz targets: every parser of untrusted bytes, under ASan + UBSan (CODING.md, Security).

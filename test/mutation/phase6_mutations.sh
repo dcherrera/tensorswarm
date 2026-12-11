@@ -47,5 +47,13 @@ mutate "settings partially applied" src/daemon/tswarmd_store.c 's/apply_setting\
 mutate "slow clients never cut off" src/daemon/tswarmd_server.c 's/if \(client->fd >= 0 && now >= client->deadline_ms\) close_connection\(client\);/(void)now;/' "$LOCAL"
 mutate "connection cap raised past the test's 32" src/daemon/tswarmd_server.h 's/MAX_CONNECTIONS 32/MAX_CONNECTIONS 128/' "$LOCAL"
 
+UI="make all ui-web ui-native >/dev/null && sh test/host/test_ui_local.sh build/tswarm build/tswarmd build/ui build/tswarm-ui build/test_ui_local"
+if command -v pkg-config > /dev/null && pkg-config --exists sdl3; then
+    mutate "WASM UI sends no token" ui/web/tswarm_ui.js "s/const headers = \\{ Authorization: 'Bearer ' \\+ token \\};/const headers = {};/" "$UI"
+    mutate "UI never accepts the licence" ui/tswarm_ui.c 's/job_action\(download->id, "accept"\);\n        if \(strcmp\(download->state, "done"\)/(void)0;\n        if (strcmp(download->state, "done")/' "$UI"
+else
+    echo "skipped: UI mutations (no SDL3)"
+fi
+
 rm -rf "$MUT"
 [ $survived -eq 0 ]

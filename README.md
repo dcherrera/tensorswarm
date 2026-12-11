@@ -51,6 +51,12 @@ exits; `--no-seed` exits at once. Caps, for `get` and `seed`: `--max-upload-rate
     tswarm get <link>                         # no -o: hands the download to the running tswarmd and follows it
     tswarm daemon ls | add <link> | accept | pause | resume | remove <id>
 
+UI: one C + elimgui program, built twice. `make ui-web` (clang with the wasm32 target) puts the WASM UI in
+`build/ui/`, which `tswarmd` serves at `http://127.0.0.1:6880/` (open the link from `tswarm daemon url`);
+`make ui-native` builds `build/tswarm-ui` (SDL3). Screens: downloads, add by link, the licence before a model
+downloads, seeding, settings, and a first-use notice. `make test-ui` runs both against a local daemon (the WASM UI
+in a headless Chrome, Chromium or Brave).
+
 `tswarmd` runs each download as a `tswarm get` child and serves every finished one from one `tswarm seed` child on
 the listen port, under the caps in its settings. A model's licence is shown before anything is fetched; the download
 starts when it is accepted. The API needs the token in `~/.tensorswarm/token` (mode 0600) and refuses requests
