@@ -5,7 +5,7 @@
  * @brief Standalone mutation fuzzer for targets written against the libFuzzer entry point
  *        (LLVMFuzzerTestOneInput). Deterministic (fixed seed), so a crash reproduces; built with ASan + UBSan.
  *        Where libFuzzer is available the same targets link against it instead of this driver.
- *        Usage: fuzz_<target> [iterations]
+ *        Usage: fuzz_<target> [iterations] | --write-seeds DIR (seed inputs as files: a libFuzzer corpus)
  *
  * @status None
  * @issues None
@@ -61,7 +61,24 @@ static size_t mutate_once(uint8_t *input, size_t length) {
     return length;
 }
 
+/* Writes each seed input to DIR/seed_<n>. @return 0, or 1. */
+static int write_seeds(const char *directory) {
+    for (size_t i = 0; i < tsw_fuzz_seed_count; i++) {
+        char path[4096];
+        snprintf(path, sizeof path, "%s/seed_%zu", directory, i);
+        FILE *file = fopen(path, "wb");
+        int written = file && fwrite(tsw_fuzz_seeds[i], 1, tsw_fuzz_seed_lengths[i], file) == tsw_fuzz_seed_lengths[i];
+        if (file && fclose(file) != 0) written = 0;
+        if (!written) {
+            fprintf(stderr, "fuzz: cannot write %s\n", path);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 3 && strcmp(argv[1], "--write-seeds") == 0) return write_seeds(argv[2]);
     long iterations = argc > 1 ? strtol(argv[1], NULL, 10) : 200000;
     static uint8_t input[FUZZ_MAX_INPUT];
     for (size_t i = 0; i < tsw_fuzz_seed_count; i++) LLVMFuzzerTestOneInput((const uint8_t *)tsw_fuzz_seeds[i], tsw_fuzz_seed_lengths[i]);
