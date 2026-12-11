@@ -22,7 +22,7 @@ C11, no dependencies beyond libc and the curl command; the Ingot decoder comes f
     tswarm record <file>                       # sha256, size, BEP 52 pieces root, canonical v2 infohash
     tswarm seed <file> --listen 6881           # serve a file to peers
     tswarm get <sha256> --size N -o PATH \
-        [--root HEX] [--peer HOST:PORT]... [--web URL]... [--web-streams N]
+        [--root HEX] [--peer HOST:PORT]... [--web URL]... [--web-streams N] [--web-floor RATE] [--web-race]
     tswarm dht lookup <sha256>                 # holders on the DHT, with lookup time and traffic
     tswarm manifest from-hf <org/name> [REV] [--local DIR] -o M   # manifest of a Hugging Face repo
     tswarm manifest build <dir> --licence SPDX -o M               # manifest of a local model directory
@@ -32,6 +32,8 @@ C11, no dependencies beyond libc and the curl command; the Ingot decoder comes f
     tswarm get --manifest-file M -o DIR                           # the same, with the manifest at hand
     tswarm manifest build <dir> --licence SPDX -o M --ingot       # X.ingot next to X becomes X's Ingot form
 
+Peers come first: a web seed takes only pieces no peer can serve, helps while peers together deliver under
+`--web-floor` (default 1M per second, judged over 10-second windows) and joins the endgame (`--web-race`: no preference).
 `get` looks the file up on the DHT and on the LAN (BEP 14), and `seed` announces it on both (DHT every 30 minutes,
 LAN every 5), unless `--no-dht` / `--no-lsd` is given; peers also pass each other on (PEX, BEP 11; `--no-pex`).
 Peers connect over TCP, and over uTP (BEP 29, on the same port) when TCP fails; `--no-utp` turns uTP off.

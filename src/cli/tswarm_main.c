@@ -38,6 +38,8 @@ static int print_usage(void) {
             "       tswarm get tswarm:m/<id> | --manifest-file M  -o DIR [--peer HOST:PORT]... [--no-hf-web]\n"
             "       tswarm seed <dir> --manifest M... [--dir D --manifest M...]... [--file F]... [seeding options]\n"
             "                  [--web-streams N] [--web-protocols CURL_PROTO] [seeding options] [DHT options]\n"
+            "       (get: peers first; web seeds take what no peer has, help while peers deliver under\n"
+            "        --web-floor RATE, default 1M per second, and join the endgame; --web-race: no preference)\n"
             "       (get seeds what it downloaded until --seed-ratio, default 1.0; --no-seed exits at once)\n"
             "       tswarm get <link> [--state-dir DIR]   (no -o: through the running tswarmd)\n"
             "       tswarm daemon url | status | ls | add <link> | accept | pause | resume | remove <id>\n"
@@ -157,8 +159,9 @@ static int parse_get_options(int argc, char **argv, tsw_fetch_request *request, 
         if (dht_option < 0 || seed_option < 0) return -1;
         if (dht_option == 1 || seed_option == 1) continue;
         const char *option = argv[i];
-        if (strcmp(option, "--progress") == 0) {
-            *progress = 1;
+        if (strcmp(option, "--progress") == 0 || strcmp(option, "--web-race") == 0) {
+            if (option[2] == 'p') *progress = 1;
+            else request->web_race = 1;
             continue;
         }
         const char *value = i + 1 < argc ? argv[i + 1] : NULL;
@@ -175,6 +178,8 @@ static int parse_get_options(int argc, char **argv, tsw_fetch_request *request, 
         else if (strcmp(option, "--web-streams") == 0) {
             request->web_streams = atoi(value);
             if (request->web_streams < 1 || request->web_streams > TSW_FETCH_MAX_WEB_STREAMS) return -1;
+        } else if (strcmp(option, "--web-floor") == 0) {
+            if (tsw_seed_parse_size(value, &request->peer_floor_rate) != 0 || request->peer_floor_rate == 0) return -1;
         }
         else return -1;
     }

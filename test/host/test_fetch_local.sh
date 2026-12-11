@@ -15,6 +15,8 @@ SLOW_PORT=$((BASE + 2))
 IMPOSTOR_SEED_PORT=$((BASE + 3))
 IMPOSTOR_PORT=$((BASE + 4))
 EARLY_FLIP_PORT=$((BASE + 5))
+STEADY_PORT=$((BASE + 6))
+TRICKLE_PORT=$((BASE + 7))
 failures=0
 checks=0
 pids=""
@@ -51,11 +53,35 @@ same_as_source() { [ -f "$1" ] && [ "$(shasum -a 256 "$1" | cut -d' ' -f1)" = "$
 log_has() { grep -q "$2" "$WORK/$1.log"; }
 bytes_from() { sed -n "s/.*: \([0-9]*\) bytes from peers, \([0-9]*\) from web seeds.*/\\$2/p" "$WORK/$1.log"; }
 
+PIECE=4194304
 get both --peer 127.0.0.1:$SEED_PORT --web "$WEB"
 check "peer + web: verified file" same_as_source "$WORK/both.out"
 check "peer + web: peer supplied bytes" [ "$(bytes_from both 1)" -gt 0 ]
-check "peer + web: web seed supplied bytes" [ "$(bytes_from both 2)" -gt 0 ]
+check "peer + web, peers first: web seed only in the endgame (<= 1 piece)" [ "$(bytes_from both 2)" -le $PIECE ]
 check "peer + web: root claimed by peer" log_has both "root claimed by peers"
+
+get race --peer 127.0.0.1:$SEED_PORT --web "$WEB" --web-race
+check "peer + web, --web-race: verified file" same_as_source "$WORK/race.out"
+check "peer + web, --web-race: peer supplied bytes" [ "$(bytes_from race 1)" -gt 0 ]
+check "peer + web, --web-race: web seed supplied more than the endgame" [ "$(bytes_from race 2)" -gt $PIECE ]
+
+# Peers first against the floor (spec §7): a peer capped at 1.5 MB/s stays over the 1 MB/s default floor, so the web
+# seed waits (endgame only); a peer capped at 400 kB/s is under it, so after the first 10 s window the web seed helps.
+"$TSWARM" seed "$SOURCE" --listen "$TRICKLE_PORT" --max-upload-rate 400K --no-dht --no-lsd > "$WORK/trickle_seed.log" 2>&1 & pids="$pids $!"
+SMALL_SIZE=$((21 * 1024 * 1024))
+head -c "$SMALL_SIZE" "$SOURCE" > "$WORK/small.bin"
+SMALL_SHA=$(shasum -a 256 "$WORK/small.bin" | cut -d' ' -f1)
+"$TSWARM" seed "$WORK/small.bin" --listen "$STEADY_PORT" --max-upload-rate 1500K --no-dht --no-lsd > "$WORK/steady_seed.log" 2>&1 & pids="$pids $!"
+sleep 1
+"$TSWARM" get "$SMALL_SHA" --size "$SMALL_SIZE" -o "$WORK/held.out" --peer 127.0.0.1:$STEADY_PORT --web "file://$WORK/small.bin" \
+    --web-protocols =file --no-dht --no-lsd --no-seed --state-dir "$WORK/state" > "$WORK/held.log" 2>&1
+check "peer over the floor: verified file" [ "$(shasum -a 256 "$WORK/held.out" 2>/dev/null | cut -d' ' -f1)" = "$SMALL_SHA" ]
+check "peer over the floor: web seed only in the endgame (<= 1 piece)" [ "$(bytes_from held 2)" -le $PIECE ]
+check "peer over the floor: web seeds never told to help" sh -c "! grep -q 'web seeds help' '$WORK/held.log'"
+get assisted --peer 127.0.0.1:$TRICKLE_PORT --web "$WEB"
+check "peer under the floor: verified file" same_as_source "$WORK/assisted.out"
+check "peer under the floor: web seeds help" log_has assisted "web seeds help"
+check "peer under the floor: web seed carried most bytes" [ "$(bytes_from assisted 2)" -gt "$(bytes_from assisted 1)" ]
 
 get peer_only --peer 127.0.0.1:$SEED_PORT --root "$ROOT"
 check "peer only, root given: verified file" same_as_source "$WORK/peer_only.out"

@@ -212,6 +212,8 @@ typedef struct {
     const char         *web_base;           /* tests: file:// copy of the model; base + "/" + path */
     const char         *web_protocols;
     int                 web_streams;
+    int                 web_race;           /* web seeds and peers race (default peers first) */
+    uint64_t            peer_floor_rate;    /* --web-floor; 0: the library default */
     int                 no_hf_web;
     int                 no_ingot;           /* fetch originals even when a manifest lists an Ingot form */
     int                 keep_ingot;         /* keep the .ingot after decoding (to seed the Ingot form) */
@@ -246,6 +248,8 @@ static int parse_get_option(model_get *get, const char *option, const char *valu
     else if (strcmp(option, "--web-streams") == 0) {
         get->web_streams = atoi(value);
         if (get->web_streams < 1 || get->web_streams > TSW_FETCH_MAX_WEB_STREAMS) return -1;
+    } else if (strcmp(option, "--web-floor") == 0) {
+        if (tsw_seed_parse_size(value, &get->peer_floor_rate) != 0 || get->peer_floor_rate == 0) return -1;
     } else return -1;
     return 0;
 }
@@ -269,9 +273,10 @@ static int parse_get_options(int argc, char **argv, model_get *get) {
             else get->keep_ingot = 1;
             continue;
         }
-        if (strcmp(argv[i], "--progress") == 0 || strcmp(argv[i], "--resolve-only") == 0) {
+        if (strcmp(argv[i], "--progress") == 0 || strcmp(argv[i], "--resolve-only") == 0 || strcmp(argv[i], "--web-race") == 0) {
             if (argv[i][2] == 'p') get->progress.enabled = 1;
-            else get->resolve_only = 1;
+            else if (argv[i][2] == 'r') get->resolve_only = 1;
+            else get->web_race = 1;
             continue;
         }
         if (i + 1 >= argc || parse_get_option(get, argv[i], argv[i + 1]) != 0) return -1;
@@ -386,7 +391,8 @@ static int fetch_record(model_get *get, const tsw_file_record *record, int has_r
     tsw_fetch_request request = { .output_path = path, .size = record->size, .have_root = has_root,
                                   .peer_endpoints = peers, .peer_count = count, .web_urls = webs->pointers,
                                   .web_count = webs->count, .web_protocols = get->web_protocols,
-                                  .web_streams = get->web_streams, .download_rate = get->seed.caps.download_rate,
+                                  .web_streams = get->web_streams, .web_race = get->web_race,
+                                  .peer_floor_rate = get->peer_floor_rate, .download_rate = get->seed.caps.download_rate,
                                   .listen_port = get->dht.listen_port, .no_pex = !get->dht.pex_enabled,
                                   .utp = get->utp, .utp_only = get->dht.utp_only,
                                   .verified_prefix = decoder ? tsw_ingot_decoder_feed : NULL, .verified_prefix_context = decoder,
@@ -523,7 +529,7 @@ int tswarm_get_model_command(int argc, char **argv) {
     tswarm_seed_options_init(&get->seed);
     if (parse_get_options(argc, argv, get) != 0) {
         fprintf(stderr, "usage: tswarm get tswarm:m/<id> | --manifest-file M  -o DIR [--peer HOST:PORT]...\n"
-                        "                  [--no-hf-web] [--web-streams N] [--progress] [--resolve-only [--save-manifest PATH]]\n"
+                        "                  [--no-hf-web] [--web-streams N] [--web-race] [--web-floor RATE] [--progress] [--resolve-only [--save-manifest PATH]]\n"
                         "                  [seeding options] [DHT options]\n");
         free(get);
         return 2;

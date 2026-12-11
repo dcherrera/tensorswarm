@@ -28,7 +28,7 @@ LIB_SOURCES := src/hash/tsw_sha256.c src/hash/tsw_hex.c src/hash/tsw_merkle.c \
                src/buffer/tsw_byte_buffer.c src/bencode/tsw_bencode.c src/record/tsw_file_record.c \
                src/wire/tsw_wire_message.c src/wire/tsw_extended_handshake.c src/wire/tsw_peer_id.c \
                src/net/tsw_tcp_socket.c src/transfer/tsw_seeder.c src/transfer/tsw_peer_source.c \
-               src/transfer/tsw_webseed_source.c src/transfer/tsw_fetch_resume.c src/transfer/tsw_fetch.c src/transfer/tsw_root_blacklist.c \
+               src/transfer/tsw_webseed_source.c src/transfer/tsw_fetch_resume.c src/transfer/tsw_fetch.c src/transfer/tsw_piece_picker.c src/transfer/tsw_root_blacklist.c \
                src/dht/tsw_dht_address.c src/dht/tsw_dht_node_id.c src/dht/tsw_dht_message.c \
                src/dht/tsw_dht_routing_table.c src/dht/tsw_dht_lookup.c src/dht/tsw_dht_peer_store.c src/dht/tsw_dht.c \
                src/dht/tsw_dht_state_file.c src/dht/tsw_dht_runner.c \
@@ -47,7 +47,7 @@ LIB_OBJECTS := $(LIB_SOURCES:%.c=$(BUILD)/%.o)
 LIBRARY     := $(BUILD)/libtensorswarm.a
 CLI         := $(BUILD)/tswarm
 TESTS       := $(BUILD)/test_sha256 $(BUILD)/test_merkle $(BUILD)/test_bencode $(BUILD)/test_wire $(BUILD)/test_dht $(BUILD)/test_dht_network $(BUILD)/test_manifest $(BUILD)/test_link_json \
-               $(BUILD)/test_seed_policy $(BUILD)/test_discovery $(BUILD)/test_utp $(BUILD)/test_nat $(BUILD)/test_holepunch $(BUILD)/test_control $(BUILD)/test_daemon
+               $(BUILD)/test_seed_policy $(BUILD)/test_piece_picker $(BUILD)/test_discovery $(BUILD)/test_utp $(BUILD)/test_nat $(BUILD)/test_holepunch $(BUILD)/test_control $(BUILD)/test_daemon
 
 all: $(LIBRARY) $(CLI) $(DAEMON)
 

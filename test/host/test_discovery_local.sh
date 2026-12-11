@@ -47,8 +47,9 @@ SLOW=$((BASE + 1)); FAST=$((BASE + 2))
 "$TSWARM" seed "$SOURCE" --listen "$SLOW" --no-dht --no-lsd --max-upload-rate 512K --state-dir "$WORK/s2" > "$WORK/slow.log" 2>&1 &
 pids="$pids $!"
 sleep 1
-# the fast peer: fetches from the slow seeder + a file:// web seed (so the seeder learns its listen port), then seeds
-"$TSWARM" get "$SHA" --size "$SIZE" --root "$ROOT" -o "$WORK/fast.out" --peer "127.0.0.1:$SLOW" --web "file://$SOURCE" \
+# the fast peer: fetches from the slow seeder + a file:// web seed (so the seeder learns its listen port; --web-race so
+# the web seed need not wait for the slow peer), then seeds
+"$TSWARM" get "$SHA" --size "$SIZE" --root "$ROOT" -o "$WORK/fast.out" --peer "127.0.0.1:$SLOW" --web "file://$SOURCE" --web-race \
     --web-protocols =file --no-dht --no-lsd --listen "$FAST" --state-dir "$WORK/g2" > "$WORK/fast.log" 2>&1 &
 pids="$pids $!"
 for i in 1 2 3 4 5 6 7 8 9 10; do has "$WORK/fast.log" "seeding 1 files" && break; sleep 1; done
