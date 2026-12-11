@@ -28,7 +28,7 @@ LIB_SOURCES := src/hash/tsw_sha256.c src/hash/tsw_hex.c src/hash/tsw_merkle.c \
                src/buffer/tsw_byte_buffer.c src/bencode/tsw_bencode.c src/record/tsw_file_record.c \
                src/wire/tsw_wire_message.c src/wire/tsw_extended_handshake.c src/wire/tsw_peer_id.c \
                src/net/tsw_tcp_socket.c src/transfer/tsw_seeder.c src/transfer/tsw_peer_source.c \
-               src/transfer/tsw_webseed_source.c src/transfer/tsw_fetch_resume.c src/transfer/tsw_fetch.c src/transfer/tsw_root_blacklist.c \
+               src/transfer/tsw_webseed_source.c src/transfer/tsw_fetch_resume.c src/transfer/tsw_fetch.c src/transfer/tsw_piece_picker.c src/transfer/tsw_root_blacklist.c \
                src/dht/tsw_dht_address.c src/dht/tsw_dht_node_id.c src/dht/tsw_dht_message.c \
                src/dht/tsw_dht_routing_table.c src/dht/tsw_dht_lookup.c src/dht/tsw_dht_peer_store.c src/dht/tsw_dht.c \
                src/dht/tsw_dht_state_file.c src/dht/tsw_dht_runner.c \
@@ -47,7 +47,7 @@ LIB_OBJECTS := $(LIB_SOURCES:%.c=$(BUILD)/%.o)
 LIBRARY     := $(BUILD)/libtensorswarm.a
 CLI         := $(BUILD)/tswarm
 TESTS       := $(BUILD)/test_sha256 $(BUILD)/test_merkle $(BUILD)/test_bencode $(BUILD)/test_wire $(BUILD)/test_dht $(BUILD)/test_dht_network $(BUILD)/test_manifest $(BUILD)/test_link_json \
-               $(BUILD)/test_seed_policy $(BUILD)/test_discovery $(BUILD)/test_utp $(BUILD)/test_nat $(BUILD)/test_holepunch $(BUILD)/test_control $(BUILD)/test_daemon
+               $(BUILD)/test_seed_policy $(BUILD)/test_piece_picker $(BUILD)/test_discovery $(BUILD)/test_utp $(BUILD)/test_nat $(BUILD)/test_holepunch $(BUILD)/test_control $(BUILD)/test_daemon
 
 all: $(LIBRARY) $(CLI) $(DAEMON)
 
@@ -154,14 +154,17 @@ test-ui: all ui-web
 -include $(shell find $(BUILD) -name '*.d' 2>/dev/null)
 
 # Fuzz targets: every parser of untrusted bytes, under ASan + UBSan (CODING.md, Security).
+# The standalone driver; test/fuzz/long_fuzz.sh empties it and sets FUZZ_ENGINE=-fsanitize=fuzzer (libFuzzer).
+FUZZ_DRIVER  ?= test/fuzz/tsw_fuzz_driver.c
+FUZZ_ENGINE  ?=
 FUZZ_FLAGS   := -std=c11 -g -O1 -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE -pthread \
-                -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
+                -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer $(FUZZ_ENGINE)
 FUZZ_TARGETS := $(BUILD)/fuzz_bencode $(BUILD)/fuzz_wire_message $(BUILD)/fuzz_dht $(BUILD)/fuzz_manifest \
                 $(BUILD)/fuzz_link $(BUILD)/fuzz_json $(BUILD)/fuzz_tsw_get $(BUILD)/fuzz_ingot $(BUILD)/fuzz_lsd $(BUILD)/fuzz_pex $(BUILD)/fuzz_utp \
                 $(BUILD)/fuzz_natpmp $(BUILD)/fuzz_upnp $(BUILD)/fuzz_holepunch $(BUILD)/fuzz_control
 FUZZ_ITERATIONS ?= 200000
 
-$(BUILD)/fuzz_%: test/fuzz/fuzz_%.c test/fuzz/tsw_fuzz_driver.c $(LIB_SOURCES)
+$(BUILD)/fuzz_%: test/fuzz/fuzz_%.c $(FUZZ_DRIVER) $(LIB_SOURCES)
 	@mkdir -p $(BUILD)
 	$(CC) $(FUZZ_FLAGS) $^ -o $@
 
@@ -171,7 +174,7 @@ fuzz: $(FUZZ_TARGETS)
 .PHONY: fuzz
 
 # The control API with the daemon's routes, jobs and store (no server, no children).
-$(BUILD)/fuzz_control: test/fuzz/fuzz_control.c test/fuzz/tsw_fuzz_driver.c $(LIB_SOURCES) $(DAEMON_SOURCES)
+$(BUILD)/fuzz_control: test/fuzz/fuzz_control.c $(FUZZ_DRIVER) $(LIB_SOURCES) $(DAEMON_SOURCES)
 	@mkdir -p $(BUILD)
 	$(CC) $(FUZZ_FLAGS) $^ -o $@
 
@@ -191,10 +194,10 @@ $(BUILD)/tsw_test_safetensors: $(BUILD)/test/host/tsw_test_safetensors.o
 	$(CC) $(CFLAGS) $^ -o $@
 
 # The Ingot decoder as tswarm drives it, under ASan + UBSan (foundry sources, foundry flags).
-$(BUILD)/fuzz_ingot: test/fuzz/fuzz_ingot.c test/fuzz/fuzz_ingot_seed.h test/fuzz/tsw_fuzz_driver.c src/ingot/tsw_ingot_decode.c \
+$(BUILD)/fuzz_ingot: test/fuzz/fuzz_ingot.c test/fuzz/fuzz_ingot_seed.h $(FUZZ_DRIVER) src/ingot/tsw_ingot_decode.c \
                     src/hash/tsw_sha256.c $(INGOT_SOURCES)
 	@mkdir -p $(BUILD)
 	$(CC) -std=c11 -g -O1 -I$(FOUNDRY) -D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -pthread \
-	      -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
-	      test/fuzz/fuzz_ingot.c test/fuzz/tsw_fuzz_driver.c src/ingot/tsw_ingot_decode.c src/hash/tsw_sha256.c \
+	      -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer $(FUZZ_ENGINE) \
+	      test/fuzz/fuzz_ingot.c $(FUZZ_DRIVER) src/ingot/tsw_ingot_decode.c src/hash/tsw_sha256.c \
 	      $(INGOT_SOURCES) -lm -o $@
