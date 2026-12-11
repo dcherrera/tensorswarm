@@ -17,7 +17,9 @@
 
 #include <pthread.h>
 #include <signal.h>
+#include <errno.h>
 #include <stdio.h>
+#include <sys/stat.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -46,8 +48,9 @@ static int parse_ratio(const char *text, double *ratio) {
 
 int tswarm_seed_parse_option(int argc, char **argv, int *index, tswarm_seed_options *options) {
     const char *option = argv[*index];
-    if (strcmp(option, "--no-seed") == 0) {
-        options->no_seed = 1;
+    if (strcmp(option, "--no-seed") == 0 || strcmp(option, "--no-record-cache") == 0) {
+        if (option[5] == 's') options->no_seed = 1;
+        else options->no_record_cache = 1;
         return 1;
     }
     static const char *const with_value[] = { "--listen", "--seed-ratio", "--max-upload-rate", "--max-download-rate",
@@ -74,6 +77,15 @@ int tswarm_seed_parse_option(int argc, char **argv, int *index, tswarm_seed_opti
     default: result = parse_count(value, 1, 1 << 20, &caps->max_files); break;
     }
     return result == 0 ? 1 : -1;
+}
+
+const char *tswarm_seed_record_cache(const tswarm_seed_options *options, tswarm_dht_options *dht, char *path, size_t capacity) {
+    if (options->no_record_cache || tswarm_dht_state_file(dht, "records", path, capacity) != 0) return NULL;
+    if (mkdir(path, 0700) != 0 && errno != EEXIST) {
+        fprintf(stderr, "tswarm: cannot create %s; files are hashed on each start\n", path);
+        return NULL;
+    }
+    return path;
 }
 
 /* port: the local listen port (DHT socket, LSD); announce_port: the one peers reach us on (mapped). @return the

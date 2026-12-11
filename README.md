@@ -39,7 +39,8 @@ LAN every 5), unless `--no-dht` / `--no-lsd` is given; peers also pass each othe
 Peers connect over TCP, and over uTP (BEP 29, on the same port) when TCP fails; `--no-utp` turns uTP off.
 `--map-port` forwards the listen port on the home gateway (PCP, NAT-PMP or UPnP; off by default). A seeder behind a
 NAT keeps links to a few other holders that can introduce peers to it (BEP 55 holepunch; `--relay HOST:PORT`).
-state (`dht.dat`, `bad_roots`, `upload_month`) lives in `~/.tensorswarm/` (`--state-dir`).
+state (`dht.dat`, `bad_roots`, `upload_month`, `records/`) lives in `~/.tensorswarm/` (`--state-dir`). `records/` lets `seed`
+restart without re-reading files whose size, mtime and ctime did not change (`--no-record-cache` to hash anyway).
 
 After a verified download, `get` seeds what it fetched until it has uploaded it once (`--seed-ratio 1.0`), then
 exits; `--no-seed` exits at once. Caps, for `get` and `seed`: `--max-upload-rate R`, `--max-download-rate R`,
