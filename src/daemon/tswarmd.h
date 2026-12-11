@@ -24,6 +24,9 @@
 #define TSWARMD_LINE_MAX         1024
 #define TSWARMD_DEFAULT_PORT     6880
 #define TSWARMD_DEFAULT_ACTIVE   2      /* downloads at once (the 2-core weak host) */
+#define TSWARMD_MODE_SEED        0      /* privacy modes (spec §12), passed to children as tswarm --mode */
+#define TSWARMD_MODE_LEECH       1
+#define TSWARMD_MODE_WEB         2
 #define TSWARMD_SEED_RESTART_MS  10000
 
 typedef enum {
@@ -78,6 +81,7 @@ typedef struct {
     int      public_bootstrap;       /* contact the public DHT routers */
     int      max_active;
     int      notice_acknowledged;    /* first-use notice (spec §12) */
+    int      mode;                   /* TSWARMD_MODE_*: leech and web never seed */
 } tswarmd_settings;
 
 typedef struct {

@@ -83,6 +83,7 @@ static int run_seed_command(int argc, char **argv) {
         int seed_option = dht_option == 0 ? tswarm_seed_parse_option(argc, argv, &i, &seed) : 0;
         if (dht_option < 0 || seed_option < 0 || (dht_option == 0 && seed_option == 0)) return print_usage();
     }
+    if (tswarm_seed_mode_refused(&seed)) return 1;
     tsw_served_file served;
     if (tsw_served_file_open(path, &served) != 0) return 1;
     print_record(&served.record);
@@ -195,6 +196,16 @@ static int run_get_command(int argc, char **argv) {
     tswarm_progress progress = { .last_permille = -1 };
     tswarm_seed_options_init(&seed);
     if (parse_get_options(argc, argv, &request, peers, webs, &dht, &seed, &progress.enabled) != 0) return print_usage();
+    tswarm_mode_apply(seed.mode, &seed.no_seed, &dht);
+    if (seed.mode == TSWARM_MODE_WEB) {
+        if (request.peer_count > 0) fprintf(stderr, "tswarm: --mode web: %d peer(s) not contacted\n", request.peer_count);
+        request.peer_count = 0;
+        if (request.web_count == 0) {
+            fprintf(stderr, "tswarm: --mode web needs a web seed (--web URL)\n");
+            return 1;
+        }
+    }
+    tswarm_first_use_notice(&dht, seed.mode);
     if (progress.enabled) {
         progress.total = progress.file_size = request.size;
         request.progress = tswarm_progress_fetch;
