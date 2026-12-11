@@ -25,7 +25,7 @@ INGOT_LIBRARY  := $(BUILD)/libingot.a
 INGOT_CLI      := $(BUILD)/ingot
 
 LIB_SOURCES := src/hash/tsw_sha256.c src/hash/tsw_hex.c src/hash/tsw_merkle.c \
-               src/buffer/tsw_byte_buffer.c src/bencode/tsw_bencode.c src/record/tsw_file_record.c \
+               src/buffer/tsw_byte_buffer.c src/bencode/tsw_bencode.c src/record/tsw_file_record.c src/record/tsw_torrent_file.c \
                src/wire/tsw_wire_message.c src/wire/tsw_extended_handshake.c src/wire/tsw_peer_id.c \
                src/net/tsw_tcp_socket.c src/transfer/tsw_seeder.c src/transfer/tsw_peer_source.c \
                src/transfer/tsw_webseed_source.c src/transfer/tsw_fetch_resume.c src/transfer/tsw_fetch.c src/transfer/tsw_root_blacklist.c \
