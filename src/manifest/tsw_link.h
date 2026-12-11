@@ -55,4 +55,12 @@ int tsw_link_format_manifest(const uint8_t id[32], uint64_t size, char *out, siz
 /** Writes `tswarm:f/<sha256 hex>?s=<size>[&r=<root hex>]` into out. @return 0, or -1 when it does not fit. */
 int tsw_link_format_file(const uint8_t sha256[32], uint64_t size, const uint8_t *root, char *out, size_t capacity);
 
+/**
+ * Writes a BitTorrent v2 magnet for a canonical torrent (spec §20.1): `magnet:?xt=urn:btmh:1220<infohash>&dn=<name>
+ * &xl=<size>`, then `&ws=` per web seed and `&x.pe=` per peer (host:port). dn and ws are percent-encoded; name may
+ * be NULL. @return 0, or -1 when it does not fit.
+ */
+int tsw_link_format_magnet(const uint8_t infohash[32], uint64_t size, const char *name, const char *const *webs,
+                           int web_count, const char *const *peers, int peer_count, char *out, size_t capacity);
+
 #endif

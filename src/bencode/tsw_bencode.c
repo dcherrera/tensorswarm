@@ -149,6 +149,15 @@ int tsw_bencode_decode_unsorted(const uint8_t *input, size_t length, tsw_bencode
     return decode(input, length, document, 1);
 }
 
+int tsw_bencode_decode_prefix_unsorted(const uint8_t *input, size_t length, tsw_bencode_document *document,
+                                       size_t *consumed) {
+    bencode_parser parser = { input, length, 0, document, 1 };
+    document->node_count = 0;
+    if (parse_value(&parser, 0) != 0) return -1;
+    *consumed = parser.position;
+    return 0;
+}
+
 long tsw_bencode_child(const tsw_bencode_document *document, size_t node_index, size_t position) {
     if (node_index >= document->node_count) return -1;
     const tsw_bencode_node *node = &document->nodes[node_index];

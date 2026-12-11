@@ -3,7 +3,7 @@
 /**
  * @file test_wire.c
  * @brief Wire messages: handshake, every message type round trip, incremental parsing, size limits, the extended
- *        handshake record, and the sha256 lookup key.
+ *        handshake record and its BEP 9 fields, `ut_metadata` messages, and the sha256 lookup key.
  *
  * @status None
  * @issues None
@@ -13,6 +13,7 @@
 #include "../../src/hash/tsw_hex.h"
 #include "../../src/wire/tsw_extended_handshake.h"
 #include "../../src/wire/tsw_get_message.h"
+#include "../../src/wire/tsw_metadata_message.h"
 #include "../../src/wire/tsw_wire_message.h"
 #include "tsw_test_check.h"
 
@@ -96,11 +97,20 @@ static void check_extended_handshake(void) {
     TSW_CHECK(decoded.has_record && decoded.record.size == record.size && decoded.request_queue_depth == 250);
     TSW_CHECK(decoded.listen_port == 51413 && decoded.pex_id == TSW_PEX_LOCAL_EXTENSION_ID);
     TSW_CHECK(memcmp(decoded.record.pieces_root, record.pieces_root, 32) == 0);
+    tsw_byte_buffer info;   /* BEP 9: a file connection offers its canonical info dict */
+    tsw_byte_buffer_init(&info);
+    TSW_CHECK(tsw_file_record_encode_info_dict(&record, &info) == 0);
+    TSW_CHECK(decoded.metadata_id == TSW_METADATA_LOCAL_EXTENSION_ID && decoded.metadata_size == info.length);
+    tsw_byte_buffer_free(&info);
     tsw_byte_buffer_free(&out);
 
     const char *stock = "d1:md11:ut_metadatai2ee1:pi6881e1:v13:qBittorrent 5e";
     TSW_CHECK(tsw_extended_handshake_decode((const uint8_t *)stock, strlen(stock), &decoded) == 0 && !decoded.has_record);
     TSW_CHECK(decoded.listen_port == 6881 && decoded.pex_id == 0);
+    TSW_CHECK(decoded.metadata_id == 2);
+    const char *stock_size = "d1:md11:ut_metadatai3ee13:metadata_sizei2000000ee";   /* over the cap: not taken */
+    TSW_CHECK(tsw_extended_handshake_decode((const uint8_t *)stock_size, strlen(stock_size), &decoded) == 0);
+    TSW_CHECK(decoded.metadata_id == 3 && decoded.metadata_size == 0);
     const char *stock_pex = "d1:md6:ut_pexi1ee1:pi70000ee";   /* port out of range: not taken */
     TSW_CHECK(tsw_extended_handshake_decode((const uint8_t *)stock_pex, strlen(stock_pex), &decoded) == 0);
     TSW_CHECK(decoded.pex_id == 1 && decoded.listen_port == 0);
@@ -120,6 +130,7 @@ static void check_manifest_handshake(void) {
     TSW_CHECK(!decoded.has_record && decoded.tsw_get_id == TSW_GET_LOCAL_EXTENSION_ID && decoded.manifest_count == 2);
     TSW_CHECK(decoded.listen_port == 0);
     TSW_CHECK(decoded.manifests[1][0] == 0x0b);
+    TSW_CHECK(decoded.metadata_id == 0 && decoded.metadata_size == 0);   /* no file: no metadata offered */
     tsw_byte_buffer_free(&out);
     const char *bad_id = "d1:md7:tsw_geti300eee";
     TSW_CHECK(tsw_extended_handshake_decode((const uint8_t *)bad_id, strlen(bad_id), &decoded) == 0 && decoded.tsw_get_id == 0);
@@ -159,6 +170,54 @@ static void check_tsw_get(void) {
     tsw_byte_buffer_free(&out);
 }
 
+static void check_metadata_message(void) {
+    uint8_t info[40000];
+    memset(info, 0x3c, sizeof info);
+    tsw_metadata_message data = { .type = TSW_METADATA_DATA, .piece = 2, .total_size = sizeof info };
+    data.data = info + 2 * TSW_METADATA_PIECE_SIZE;
+    data.data_length = sizeof info - 2 * TSW_METADATA_PIECE_SIZE;
+    tsw_byte_buffer out;
+    tsw_byte_buffer_init(&out);
+    TSW_CHECK(tsw_metadata_encode(&data, &out) == 0);
+    const char *head = "d8:msg_typei1e5:piecei2e10:total_sizei40000ee";   /* BEP 9: dict, then the bytes */
+    TSW_CHECK(out.length == strlen(head) + data.data_length && memcmp(out.bytes, head, strlen(head)) == 0);
+    tsw_metadata_message decoded;
+    TSW_CHECK(tsw_metadata_decode(out.bytes, out.length, &decoded) == 0 && decoded.type == TSW_METADATA_DATA);
+    TSW_CHECK(decoded.piece == 2 && decoded.total_size == sizeof info && decoded.data_length == data.data_length);
+    TSW_CHECK(decoded.data == out.bytes + strlen(head));
+    TSW_CHECK(tsw_metadata_decode(out.bytes, out.length - 1, &decoded) == -1);   /* last piece one byte short */
+    out.length = 0;
+    data.piece = 0;
+    data.data = info;
+    data.data_length = TSW_METADATA_PIECE_SIZE;
+    TSW_CHECK(tsw_metadata_encode(&data, &out) == 0 && tsw_metadata_decode(out.bytes, out.length, &decoded) == 0);
+    tsw_byte_buffer_append(&out, "x", 1);                                          /* a full piece plus a byte */
+    TSW_CHECK(tsw_metadata_decode(out.bytes, out.length, &decoded) == -1);
+    out.length = 0;
+    data.total_size = TSW_METADATA_MAX_SIZE + 1;                                   /* over the cap */
+    TSW_CHECK(tsw_metadata_encode(&data, &out) == 0 && tsw_metadata_decode(out.bytes, out.length, &decoded) == -1);
+    out.length = 0;
+    data.piece = 3;
+    data.total_size = sizeof info;                                                 /* past the last piece */
+    TSW_CHECK(tsw_metadata_encode(&data, &out) == 0 && tsw_metadata_decode(out.bytes, out.length, &decoded) == -1);
+    tsw_byte_buffer_free(&out);
+
+    const char *request = "d8:msg_typei0e5:piecei0ee";
+    TSW_CHECK(tsw_metadata_decode((const uint8_t *)request, strlen(request), &decoded) == 0 &&
+              decoded.type == TSW_METADATA_REQUEST && decoded.piece == 0);
+    const char *unsorted = "d5:piecei1e8:msg_typei2ee";                            /* any key order */
+    TSW_CHECK(tsw_metadata_decode((const uint8_t *)unsorted, strlen(unsorted), &decoded) == 0 &&
+              decoded.type == TSW_METADATA_REJECT && decoded.piece == 1);
+    const char *trailing = "d8:msg_typei0e5:piecei0eexx";                          /* a request carries no bytes */
+    TSW_CHECK(tsw_metadata_decode((const uint8_t *)trailing, strlen(trailing), &decoded) == -1);
+    const char *unknown = "d8:msg_typei7e5:piecei0ee";                             /* BEP 9: ignored, not an error */
+    TSW_CHECK(tsw_metadata_decode((const uint8_t *)unknown, strlen(unknown), &decoded) == 1);
+    const char *big_piece = "d8:msg_typei0e5:piecei64ee";                          /* past 1 MiB of metadata */
+    TSW_CHECK(tsw_metadata_decode((const uint8_t *)big_piece, strlen(big_piece), &decoded) == -1);
+    const char *no_type = "d5:piecei0ee";
+    TSW_CHECK(tsw_metadata_decode((const uint8_t *)no_type, strlen(no_type), &decoded) == -1);
+}
+
 static void check_lookup_key(void) {
     uint8_t sha[32] = { 0 }, key[20], other[20];
     tsw_file_record_lookup_key(sha, key);
@@ -175,5 +234,6 @@ int main(void) {
     check_lookup_key();
     check_manifest_handshake();
     check_tsw_get();
+    check_metadata_message();
     return TSW_TEST_REPORT("test_wire");
 }

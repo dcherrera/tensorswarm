@@ -24,7 +24,7 @@ INGOT_OBJECTS  := $(INGOT_SOURCES:%.c=$(BUILD)/%.o)
 INGOT_LIBRARY  := $(BUILD)/libingot.a
 INGOT_CLI      := $(BUILD)/ingot
 
-LIB_SOURCES := src/hash/tsw_sha256.c src/hash/tsw_hex.c src/hash/tsw_merkle.c \
+LIB_SOURCES := src/hash/tsw_sha256.c src/hash/tsw_hex.c src/hash/tsw_merkle.c src/hash/tsw_piece_tree.c \
                src/buffer/tsw_byte_buffer.c src/bencode/tsw_bencode.c src/record/tsw_file_record.c src/record/tsw_record_cache.c src/record/tsw_torrent_file.c \
                src/wire/tsw_wire_message.c src/wire/tsw_extended_handshake.c src/wire/tsw_peer_id.c \
                src/net/tsw_tcp_socket.c src/transfer/tsw_seeder.c src/transfer/tsw_peer_source.c \
@@ -35,7 +35,7 @@ LIB_SOURCES := src/hash/tsw_sha256.c src/hash/tsw_hex.c src/hash/tsw_merkle.c \
                src/json/tsw_json.c src/net/tsw_http_get.c src/manifest/tsw_file_type.c src/manifest/tsw_manifest.c \
                src/manifest/tsw_link.c src/manifest/tsw_hf_listing.c src/wire/tsw_get_message.c \
                src/transfer/tsw_manifest_fetch.c src/net/tsw_clock.c src/transfer/tsw_rate_limiter.c src/transfer/tsw_choker.c \
-               src/transfer/tsw_seed_caps.c src/transfer/tsw_peer_pool.c src/wire/tsw_pex_message.c src/net/tsw_lsd_message.c \
+               src/transfer/tsw_seed_caps.c src/transfer/tsw_peer_pool.c src/wire/tsw_pex_message.c src/wire/tsw_metadata_message.c src/net/tsw_lsd_message.c \
                src/net/tsw_lsd.c src/wire/tsw_holepunch_message.c src/transfer/tsw_relay.c src/transfer/tsw_relay_link.c src/utp/tsw_utp_packet.c src/utp/tsw_utp_connection.c src/utp/tsw_utp.c \
                src/net/tsw_http_client.c src/nat/tsw_natpmp.c src/nat/tsw_gateway.c src/nat/tsw_upnp.c src/nat/tsw_port_mapper.c
 LIB_SOURCES += src/json/tsw_json_writer.c src/control/tsw_control_request.c src/control/tsw_control_auth.c src/control/tsw_control_client.c
@@ -55,7 +55,7 @@ CRYPTO_OBJECTS := $(CRYPTO_SOURCES:%.c=$(BUILD)/%.o)
 LIB_OBJECTS := $(LIB_SOURCES:%.c=$(BUILD)/%.o)
 LIBRARY     := $(BUILD)/libtensorswarm.a
 CLI         := $(BUILD)/tswarm
-TESTS       := $(BUILD)/test_sha256 $(BUILD)/test_merkle $(BUILD)/test_bencode $(BUILD)/test_wire $(BUILD)/test_dht $(BUILD)/test_dht_network $(BUILD)/test_manifest $(BUILD)/test_link_json \
+TESTS       := $(BUILD)/test_sha256 $(BUILD)/test_merkle $(BUILD)/test_piece_tree $(BUILD)/test_bencode $(BUILD)/test_wire $(BUILD)/test_dht $(BUILD)/test_dht_network $(BUILD)/test_manifest $(BUILD)/test_link_json \
                $(BUILD)/test_seed_policy $(BUILD)/test_piece_picker $(BUILD)/test_record_cache $(BUILD)/test_discovery $(BUILD)/test_utp $(BUILD)/test_nat $(BUILD)/test_holepunch $(BUILD)/test_control $(BUILD)/test_daemon $(BUILD)/test_publisher
 
 all: $(LIBRARY) $(CLI) $(DAEMON)
@@ -74,7 +74,7 @@ $(CRYPTO_OBJECTS): $(BUILD)/%.o: %.c
 # Files that include mldsa-native headers need its configuration.
 $(BUILD)/src/crypto/tsw_hybrid_signature.o $(BUILD)/test/host/test_publisher.o: override CFLAGS += $(MLDSA_FLAGS)
 
-$(CLI): $(BUILD)/src/cli/tswarm_main.o $(BUILD)/src/cli/tswarm_dht_commands.o $(BUILD)/src/cli/tswarm_manifest_commands.o \
+$(CLI): $(BUILD)/src/cli/tswarm_main.o $(BUILD)/src/cli/tswarm_dht_commands.o $(BUILD)/src/cli/tswarm_manifest_commands.o $(BUILD)/src/cli/tswarm_magnet_command.o \
           $(BUILD)/src/cli/tswarm_model_commands.o $(BUILD)/src/cli/tswarm_seed_options.o $(BUILD)/src/cli/tswarm_privacy.o $(BUILD)/src/cli/tswarm_progress.o \
           $(BUILD)/src/cli/tswarm_daemon_client.o $(BUILD)/src/cli/tswarm_publisher_commands.o $(LIBRARY) \
           $(BUILD)/src/ingot/tsw_ingot_decode.o $(INGOT_LIBRARY)
@@ -107,14 +107,18 @@ $(BUILD)/tsw_test_flood: $(BUILD)/test/host/tsw_test_flood.o
 $(BUILD)/tsw_test_fake_gateway: $(BUILD)/test/host/tsw_test_fake_gateway.o
 	$(CC) $(CFLAGS) $^ -o $@
 
+$(BUILD)/tsw_test_metadata_client: $(BUILD)/test/host/tsw_test_metadata_client.o $(LIBRARY)
+	$(CC) $(CFLAGS) $^ -o $@
+
 test: $(TESTS) $(CLI) $(DAEMON) $(INGOT_CLI) $(BUILD)/tsw_test_safetensors $(BUILD)/tsw_test_flip_proxy $(BUILD)/tsw_test_impersonate_proxy $(BUILD)/test_libtorrent_roots \
-      $(BUILD)/tsw_test_flood $(BUILD)/tsw_test_fake_gateway
+      $(BUILD)/tsw_test_flood $(BUILD)/tsw_test_fake_gateway $(BUILD)/tsw_test_metadata_client
 	@set -e; for t in $(TESTS); do $$t $(BUILD); done
 	@$(BUILD)/test_libtorrent_roots test/reference/libtorrent
 	@sh test/host/test_merkle_reference.sh $(CLI) $(BUILD)/test_fixtures
 	@sh test/host/test_fetch_local.sh $(CLI) $(BUILD)/tsw_test_flip_proxy $(BUILD)/test_fetch $(BUILD)/tsw_test_impersonate_proxy
 	@sh test/host/test_privacy_local.sh $(CLI) $(BUILD)/test_privacy_local
 	@sh test/host/test_record_cache_local.sh $(CLI) $(BUILD)/test_record_cache_local
+	@sh test/host/test_magnet_local.sh $(CLI) $(BUILD)/tsw_test_metadata_client $(BUILD)/test_magnet_local
 	@sh test/host/test_dht_local.sh $(CLI) $(BUILD)/test_dht_local
 	@sh test/host/test_manifest_cli.sh $(CLI) $(BUILD)/test_manifest_cli
 	@sh test/host/test_model_local.sh $(CLI) $(BUILD)/tsw_test_flip_proxy $(BUILD)/test_model_local
@@ -178,7 +182,7 @@ FUZZ_ENGINE  ?=
 FUZZ_FLAGS   := -std=c11 -g -O1 -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE -pthread $(MLDSA_FLAGS) \
                 -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer $(FUZZ_ENGINE)
 FUZZ_TARGETS := $(BUILD)/fuzz_bencode $(BUILD)/fuzz_wire_message $(BUILD)/fuzz_dht $(BUILD)/fuzz_manifest \
-                $(BUILD)/fuzz_link $(BUILD)/fuzz_json $(BUILD)/fuzz_tsw_get $(BUILD)/fuzz_ingot $(BUILD)/fuzz_lsd $(BUILD)/fuzz_pex $(BUILD)/fuzz_utp \
+                $(BUILD)/fuzz_link $(BUILD)/fuzz_json $(BUILD)/fuzz_tsw_get $(BUILD)/fuzz_metadata $(BUILD)/fuzz_ingot $(BUILD)/fuzz_lsd $(BUILD)/fuzz_pex $(BUILD)/fuzz_utp \
                 $(BUILD)/fuzz_natpmp $(BUILD)/fuzz_upnp $(BUILD)/fuzz_holepunch $(BUILD)/fuzz_control \
                 $(BUILD)/fuzz_key_set $(BUILD)/fuzz_release $(BUILD)/fuzz_signature
 FUZZ_ITERATIONS ?= 200000

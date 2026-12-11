@@ -4,7 +4,8 @@
  * @file tsw_seeder.h
  * @brief Serves verified files, manifests and publisher records to peers over TCP and uTP (BEP 3 + 10 + 52; 29), from any listener
  *        that yields stream fds. A connection's BEP 3 handshake names what it wants: a file (its sha256 lookup key or truncated v2 infohash) or a manifest (K_man). File
- *        connections get the `tsw` record, a full bitfield, blocks and piece-layer hashes; every connection can fetch
+ *        connections get the `tsw` record, a full bitfield, blocks, piece-layer hashes with proofs (BEP 52) and the canonical
+ *        info dict (BEP 9 `ut_metadata`, for magnet-only clients); every connection can fetch
  *        held manifests with `tsw_get`. One thread per connection. Caps (spec §9, tsw_seed_caps): connections in
  *        total, per IP and still handshaking; a choker picks who is served; upload rate, monthly volume, ratio per
  *        file and active hours are enforced; whole-handshake and whole-message deadlines stop slow senders.
@@ -12,7 +13,7 @@
  *
  * @status None
  * @issues None
- * @todo Proof layers > 0 and base layer 0 (block proofs).
+ * @todo Base layer 0 (block proofs).
  */
 
 #ifndef TSW_SEEDER_H
