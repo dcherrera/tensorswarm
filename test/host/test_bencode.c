@@ -48,13 +48,39 @@ static void check_accept_and_reject(void) {
     TSW_CHECK(!decodes("i1ei2e"));                 /* trailing data */
     TSW_CHECK(!decodes("x"));
 
-    char deep[80];
-    memset(deep, 'l', 40);
-    memset(deep + 40, 'e', 40);
-    tsw_bencode_document document = { nodes, 256, 0 };
-    TSW_CHECK(tsw_bencode_decode((const uint8_t *)deep, sizeof deep, &document) == -1);
+    TSW_CHECK(!decodes("li-0ee"));
+    TSW_CHECK(!decodes("li01ee"));
+    TSW_CHECK(!decodes("ld1:bi0e1:ai1eee"));
+    TSW_CHECK(!decodes("ld1:ai0e1:ai1eee"));
+    TSW_CHECK(!decodes("lee"));
+
     tsw_bencode_document tiny = { nodes, 2, 0 };
     TSW_CHECK(tsw_bencode_decode((const uint8_t *)"li1ei2ee", 8, &tiny) == -1);
+}
+
+static int decodes_nested(size_t depth, const char *prefix, const char *inner) {
+    /* Each outer level is "l" or "d1:a" followed by the nested value and "e". */
+    char text[5 * TSW_BENCODE_MAX_DEPTH + sizeof "d1:ai0ee"];
+    size_t length = 0;
+    for (size_t i = 1; i < depth; i++) {
+        memcpy(text + length, prefix, strlen(prefix));
+        length += strlen(prefix);
+    }
+    memcpy(text + length, inner, strlen(inner));
+    length += strlen(inner);
+    memset(text + length, 'e', depth - 1);
+    text[length + depth - 1] = '\0';
+    return decodes(text);
+}
+
+static void check_depth_limit(void) {
+    for (size_t depth = TSW_BENCODE_MAX_DEPTH; depth <= TSW_BENCODE_MAX_DEPTH + 1; depth++) {
+        int allowed = depth == TSW_BENCODE_MAX_DEPTH;
+        TSW_CHECK(decodes_nested(depth, "l", "le") == allowed);
+        TSW_CHECK(decodes_nested(depth, "l", "li0ee") == allowed);
+        TSW_CHECK(decodes_nested(depth, "d1:a", "de") == allowed);
+        TSW_CHECK(decodes_nested(depth, "d1:a", "d1:ai0ee") == allowed);
+    }
 }
 
 static void check_lookup(void) {
@@ -121,6 +147,7 @@ static void check_canonical_info_dict(void) {
 
 int main(void) {
     check_accept_and_reject();
+    check_depth_limit();
     check_lookup();
     check_writer();
     check_canonical_info_dict();

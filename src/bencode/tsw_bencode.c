@@ -89,6 +89,7 @@ static int key_seen_before(const tsw_bencode_document *document, size_t dict_ind
 }
 
 static int parse_container(bencode_parser *parser, int depth, tsw_bencode_type type) {
+    if (depth >= TSW_BENCODE_MAX_DEPTH) return -1;
     long index = allocate_node(parser, type);
     if (index < 0) return -1;
     parser->position++;
@@ -117,7 +118,7 @@ static int parse_container(bencode_parser *parser, int depth, tsw_bencode_type t
 }
 
 static int parse_value(bencode_parser *parser, int depth) {
-    if (depth > TSW_BENCODE_MAX_DEPTH || parser->position >= parser->length) return -1;
+    if (parser->position >= parser->length) return -1;
     uint8_t lead = parser->input[parser->position];
     if (lead == 'i') {
         parser->position++;
