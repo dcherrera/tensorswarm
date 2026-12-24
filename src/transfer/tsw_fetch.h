@@ -53,6 +53,9 @@ typedef struct {
     /* optional: after each piece joins the verified prefix, the bytes verified so far (of size), from the hashing thread */
     void       (*progress)(void *context, uint64_t verified_bytes, uint64_t size);
     void        *progress_context;
+    /* optional: once the file is in place and its pieces were checked against a trusted layer, its record and layer
+       go into this record cache (tsw_record_cache.h), so a seeder started next does not read the file again */
+    const char  *record_cache_dir;
 } tsw_fetch_request;
 
 typedef struct {

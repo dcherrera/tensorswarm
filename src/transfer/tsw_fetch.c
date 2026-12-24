@@ -19,6 +19,7 @@
 #include "../hash/tsw_sha256.h"
 #include "../net/tsw_clock.h"
 #include "../record/tsw_file_record.h"
+#include "../record/tsw_record_cache.h"
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -572,6 +573,21 @@ static int prepare_verification(fetch_job *job) {
     return 0;
 }
 
+/* The file is in place with the publisher's sha256 and every piece matched the trusted layer (or root): that record and
+ * layer go into the record cache, so the seeder that follows skips its own read of the file. A miss here costs that
+ * read only. Files fetched without a trusted layer (web seeds alone, no root) are hashed by the seeder as before. */
+static void cache_record(const fetch_job *job) {
+    const tsw_fetch_request *request = job->request;
+    struct stat status;
+    if (!request->record_cache_dir || !job->verify_pieces || fstat(job->part_fd, &status) != 0) return;
+    tsw_file_record record = { .size = request->size };
+    memcpy(record.sha256, request->sha256, 32);
+    memcpy(record.pieces_root, job->root, 32);
+    size_t layer_length = job->piece_count > 1 ? (size_t)job->piece_count * 32 : 0;
+    if (tsw_record_cache_store(request->record_cache_dir, &status, &record, job->piece_layer, layer_length) != 0)
+        fprintf(stderr, "tswarm: cannot cache the record of %s (a seeder hashes it again)\n", request->output_path);
+}
+
 static int finish_file(fetch_job *job, tsw_sha256_context *sha) {
     uint8_t digest[32];
     tsw_sha256_final(sha, digest);
@@ -587,6 +603,7 @@ static int finish_file(fetch_job *job, tsw_sha256_context *sha) {
         return -1;
     }
     unlink(job->state_path);
+    cache_record(job);
     return 0;
 }
 
