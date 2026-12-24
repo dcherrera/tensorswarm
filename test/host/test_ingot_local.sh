@@ -62,6 +62,16 @@ check "peer: no decode leftovers" [ -z "$(ls "$WORK/peer" | grep -E 'decode|part
 get_model keep "tswarm:m/$ID" --peer "127.0.0.1:$BASE" --keep-ingot
 check "--keep-ingot: the .ingot stays, byte-equal" cmp -s "$MODEL/model.safetensors.ingot" "$WORK/keep/model.safetensors.ingot"
 
+# Record cache entries `get` writes: one per file checked against its root, the .ingot only when it is kept.
+records_in() { ls "$1/records" 2>/dev/null | wc -l | tr -d ' '; }
+for name in cache_drop cache_keep; do
+    [ $name = cache_keep ] && keep=--keep-ingot || keep=
+    "$TSWARM" get "tswarm:m/$ID" --peer "127.0.0.1:$BASE" $keep -o "$WORK/$name" --no-dht --no-lsd --no-seed \
+        --state-dir "$WORK/${name}_state" > "$WORK/$name.log" 2>&1
+done
+check "record cache: config + LICENSE, not the deleted .ingot" [ "$(records_in "$WORK/cache_drop_state")" -eq 2 ]
+check "record cache: --keep-ingot adds the kept .ingot" [ "$(records_in "$WORK/cache_keep_state")" -eq 3 ]
+
 get_model original "tswarm:m/$ID" --peer "127.0.0.1:$BASE" --no-ingot
 check "--no-ingot: the original is fetched" has "$WORK/original.log" "verified model.safetensors: [1-9][0-9]* bytes from peers"
 check "--no-ingot: file = original" cmp -s "$MODEL/model.safetensors" "$WORK/original/model.safetensors"

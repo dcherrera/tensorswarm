@@ -84,7 +84,8 @@ Privacy modes (`--mode`): `seed` (default: look up, announce, serve within the c
 announce or seed), `web` (web seeds only: no DHT, LAN discovery, PEX, uTP or peers). The first `get` or `seed` prints
 a notice that peers can see your address and what you hold. tswarmd takes the same as the `mode` setting.
 state (`dht.dat`, `bad_roots`, `upload_month`, `records/`) lives in `~/.tensorswarm/` (`--state-dir`). `records/` lets `seed`
-restart without re-reading files whose size, mtime and ctime did not change (`--no-record-cache` to hash anyway).
+restart without re-reading files whose size, mtime and ctime did not change, and `get` fills it for files it checked
+against their root, so seeding a fresh download reads nothing (`--no-record-cache` to hash anyway).
 
 After a verified download, `get` seeds what it fetched until it has uploaded it once (`--seed-ratio 1.0`), then
 exits; `--no-seed` exits at once. Caps, for `get` and `seed`: `--max-upload-rate R`, `--max-download-rate R`,

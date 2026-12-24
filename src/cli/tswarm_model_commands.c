@@ -238,6 +238,8 @@ typedef struct {
     tswarm_progress     progress;           /* --progress lines */
     int                 resolve_only;       /* print the manifest and its files, fetch nothing */
     const char         *save_manifest;      /* write the manifest's canonical bytes here */
+    const char         *record_cache_dir;   /* fetched files' records go here (NULL: --no-record-cache or no state dir) */
+    char                record_cache[4096];
 } model_get;
 
 static int add_endpoint(model_get *get, const char *endpoint) {
@@ -407,7 +409,8 @@ static int fetch_record(model_get *get, const tsw_file_record *record, int has_r
                                   .listen_port = get->dht.listen_port, .no_pex = !get->dht.pex_enabled,
                                   .utp = get->utp, .utp_only = get->dht.utp_only,
                                   .verified_prefix = decoder ? tsw_ingot_decoder_feed : NULL, .verified_prefix_context = decoder,
-                                  .progress = get->progress.enabled ? tswarm_progress_fetch : NULL, .progress_context = &get->progress };
+                                  .progress = get->progress.enabled ? tswarm_progress_fetch : NULL, .progress_context = &get->progress,
+                                  .record_cache_dir = decoder && !get->keep_ingot ? NULL : get->record_cache_dir };
     memcpy(request.sha256, record->sha256, 32);
     memcpy(request.root, record->pieces_root, 32);
     char bad_roots[4096];
@@ -557,6 +560,7 @@ int tswarm_get_model_command(int argc, char **argv) {
     }
     tswarm_first_use_notice(&get->dht, get->seed.mode);
     get->dht.listen_port = get->seed.no_seed ? 0 : (uint16_t)get->seed.port;
+    get->record_cache_dir = tswarm_seed_record_cache(&get->seed, &get->dht, get->record_cache, sizeof get->record_cache);
     if (tswarm_discovery_enabled(&get->dht)) get->session = tswarm_dht_session_open(&get->dht);
     get->utp = tswarm_utp_open_client(&get->dht);
     tsw_manifest manifest;

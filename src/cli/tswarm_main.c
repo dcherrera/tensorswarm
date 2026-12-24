@@ -268,7 +268,7 @@ static int parse_get_options(int argc, char **argv, tsw_fetch_request *request, 
 static int run_get_command(int argc, char **argv) {
     const char *peers[CLI_MAX_SOURCES], *webs[CLI_MAX_SOURCES];
     static char endpoints[CLI_MAX_SOURCES][128];
-    char bad_roots_path[4096];
+    char bad_roots_path[4096], record_cache[4096];
     tswarm_dht_options dht;
     tswarm_dht_options_init(&dht);
     tsw_fetch_request request;
@@ -299,6 +299,7 @@ static int run_get_command(int argc, char **argv) {
     request.listen_port = dht.listen_port;
     request.no_pex = !dht.pex_enabled;
     if (tswarm_dht_state_file(&dht, "bad_roots", bad_roots_path, sizeof bad_roots_path) == 0) request.bad_roots_path = bad_roots_path;
+    request.record_cache_dir = tswarm_seed_record_cache(&seed, &dht, record_cache, sizeof record_cache);
     if (strncmp(argv[2], "magnet:", 7) == 0) {
         tswarm_dht_session *session = tswarm_discovery_enabled(&dht) ? tswarm_dht_session_open(&dht) : NULL;
         if (session) {   /* a magnet names only K_v2 */
