@@ -156,7 +156,11 @@ window growth per round trip, slow start until the first loss or delay; the wind
 round trip) and drops to one packet on a timeout (max(rtt + 4 rtt_var, 500 ms), doubling, reset when acks progress).
 Limits: 255 packets / 306,000 bytes queued to send and 306,000 bytes held on receive per connection (the advertised
 window; packets past it are dropped), 128 connections, 32 half-open; an incoming connection is accepted only after its
-first data packet acks our random sequence number (so a spoofed SYN costs one small table entry for 10 s).
+first data packet acks our random sequence number (so a spoofed SYN costs one small table entry for 10 s). Checked
+with libtorrent 2.1.3, TCP off on its side: it downloads from `tswarm seed` over uTP alone, by torrent (16 KiB to
+20 MiB; 256 MiB with `LT_BIG=1`) and by magnet, byte-equal, with no TCP connection; a `--no-utp` seeder gives it
+nothing (`test/reference/lt_check_utp.sh`). libtorrent opens with an encrypted handshake (MSE), which we do not speak;
+it retries in plain text on a new connection.
 
 ### 4.7 Port mapping (opt-in)
 
